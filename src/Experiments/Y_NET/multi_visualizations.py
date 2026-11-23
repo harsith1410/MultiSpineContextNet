@@ -12,9 +12,9 @@ from tqdm import tqdm
 from multi_model import SpineResUNet
 
 # ---------------- Config ----------------
-VAL_DIR = "../data/raw/03_test"
-MODEL_PATH = "./models/best_model_multi.pth"
-OUT_DIR = "./test_preds_multi"
+VAL_DIR = "../../../data/raw/03_test"
+MODEL_PATH = "../../models/best_model_ynet.pth"
+OUT_DIR = "./test_preds_YNET"
 WINDOW_SIZE = (128, 128, 64)  # same as PATCH_SIZE in preprocessing
 STRIDE = (64, 64, 32)
 NUM_CLASSES = 29
@@ -22,6 +22,9 @@ NUM_CLASSES = 29
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 if torch.backends.mps.is_available():
     DEVICE = "mps"
+
+if DEVICE == "cuda":
+    torch.cuda.set_per_process_memory_fraction(0.7)
 
 
 # ---------------- Preprocessing (identical to training) ----------------
@@ -99,8 +102,11 @@ def predict_full_volume(model, volume, window_size=WINDOW_SIZE, stride=STRIDE, n
                     slice(h, h + window_size[1]),
                     slice(w, w + window_size[2]),
                 )
-                # Apply softmax before adding to properly average overlapping windows
-                logits = model(volume[sl_vol])
+                patch = volume[sl_vol]
+                keep = torch.ones_like(patch)
+                x_in = torch.cat([patch, keep], dim=1)
+
+                logits, _ = model(x_in, with_recon=False)
                 probs = F.softmax(logits, dim=1)
 
                 prob_sum[sl_prob] += probs
@@ -154,13 +160,25 @@ def save_comparison(ct, gt, pred, slice_idx, title, path, zooms, num_classes=NUM
     aspect = zooms[2] / zooms[1]
 
     axes[0].imshow(ct_s, cmap="gray", aspect=aspect)
-    axes[0].imshow(np.ma.masked_where(gt_s == 0, gt_s), cmap="nipy_spectral", vmin=0, vmax=num_classes - 1, alpha=0.6,
-                   aspect=aspect)
+    axes[0].imshow(
+        np.ma.masked_where(gt_s == 0, gt_s),
+        cmap="nipy_spectral",
+        vmin=0,
+        vmax=num_classes - 1,
+        alpha=0.6,
+        aspect=aspect,
+    )
     axes[0].set_title(f"Ground Truth - {title} (Slice {slice_idx})", color="white")
 
     axes[1].imshow(ct_s, cmap="gray", aspect=aspect)
-    axes[1].imshow(np.ma.masked_where(pr_s == 0, pr_s), cmap="nipy_spectral", vmin=0, vmax=num_classes - 1, alpha=0.6,
-                   aspect=aspect)
+    axes[1].imshow(
+        np.ma.masked_where(pr_s == 0, pr_s),
+        cmap="nipy_spectral",
+        vmin=0,
+        vmax=num_classes - 1,
+        alpha=0.6,
+        aspect=aspect,
+    )
     axes[1].set_title(f"Prediction - {title} (Slice {slice_idx})", color="white")
 
     for ax in axes:
@@ -177,7 +195,7 @@ def main():
     os.makedirs(os.path.join(OUT_DIR, "masks"), exist_ok=True)
     os.makedirs(os.path.join(OUT_DIR, "plots"), exist_ok=True)
 
-    model = SpineResUNet(in_channels=1, out_channels=NUM_CLASSES).to(DEVICE)
+    model = SpineResUNet(out_channels=NUM_CLASSES).to(DEVICE)
     model.load_state_dict(torch.load(MODEL_PATH, map_location=DEVICE))
     model.eval()
 
