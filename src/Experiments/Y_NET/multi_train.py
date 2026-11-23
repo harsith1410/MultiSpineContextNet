@@ -20,10 +20,6 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 if torch.backends.mps.is_available():
     DEVICE = "mps"
 
-if DEVICE == "cuda":
-    torch.cuda.set_per_process_memory_fraction(0.45)
-
-
 def make_masked_input(clean, patch=16, ratio=0.5):
     B, _, X, Y, Z = clean.shape
     keep = (torch.rand(B, 1, X // patch, Y // patch, Z // patch,
