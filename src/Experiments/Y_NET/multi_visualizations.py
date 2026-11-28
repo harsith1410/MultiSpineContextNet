@@ -19,9 +19,11 @@ WINDOW_SIZE = (128, 128, 64)  # same as PATCH_SIZE in preprocessing
 STRIDE = (64, 64, 32)
 NUM_CLASSES = 29
 
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-if torch.backends.mps.is_available():
-    DEVICE = "mps"
+# DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DEVICE = torch.device("cpu")
+
+torch.set_num_threads(int(os.environ.get("SLURM_CPUS_PER_TASK", 8)))
+torch.set_num_interop_threads(2)
 
 if DEVICE == "cuda":
     torch.cuda.set_per_process_memory_fraction(0.7)
@@ -31,7 +33,8 @@ if DEVICE == "cuda":
 def load_nifti(path):
     img = nib.load(path)
     img = nib.as_closest_canonical(img)
-    return img.get_fdata(), img.header.get_zooms()
+
+    return img.get_fdata(dtype=np.float32), img.header.get_zooms()
 
 
 def resample_volume(data, current_zooms, target_zooms=(1.0, 1.0, 1.0), order=1):

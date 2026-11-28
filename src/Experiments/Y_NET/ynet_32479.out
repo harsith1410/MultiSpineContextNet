@@ -1,0 +1,131 @@
+==========================================
+Starting Y-Net visualization
+==========================================
+Job ID: 32479
+Node: cn29
+CPUs: 16
+Memory: 64 GB
+Start time: Friday 27 November 2026 10:01:35 AM IST
+Python: Python 3.11.11
+All dependencies imported successfully
+PyTorch version: 2.15.0+cpu
+CUDA available: False
+==========================================
+Running multi_visualizations.py
+==========================================
+--- Test inference on cpu ---
+Found 103 test CT volumes in ../../../data/raw/03_test
+GL108_CT_ax: shape=(512, 512, 175) FG_Dice=0.8711 Vert_Dice=0.7887
+GL146_CT_ax: shape=(512, 512, 204) FG_Dice=0.8621 Vert_Dice=0.7701
+GL195_CT_ax: shape=(512, 512, 195) FG_Dice=0.8585 Vert_Dice=0.8341
+GL216_CT_ax: shape=(512, 512, 162) FG_Dice=0.8333 Vert_Dice=0.7696
+GL217_CT_ax: shape=(512, 512, 204) FG_Dice=0.8344 Vert_Dice=0.8542
+GL279_CT_ax: shape=(512, 512, 373) FG_Dice=0.9013 Vert_Dice=0.2828
+GL348_CT_ax: shape=(512, 512, 171) FG_Dice=0.8302 Vert_Dice=0.8296
+GL419_CT_ax: shape=(512, 512, 195) FG_Dice=0.8315 Vert_Dice=0.7856
+GL428_CT_ax: shape=(512, 512, 192) FG_Dice=0.7960 Vert_Dice=0.6441
+GL492_CT_ax: shape=(512, 512, 199) FG_Dice=0.8277 Vert_Dice=0.8315
+verse020_CT-sag: shape=(85, 402, 402) FG_Dice=0.9228 Vert_Dice=0.8241
+verse029_CT-sag: shape=(98, 461, 599) FG_Dice=0.9143 Vert_Dice=0.8715
+verse050_CT-sag: shape=(57, 507, 660) FG_Dice=0.9151 Vert_Dice=0.6037
+verse054_CT-sag: shape=(54, 196, 196) FG_Dice=0.9051 Vert_Dice=0.7799
+verse055_CT-sag: shape=(116, 448, 583) FG_Dice=0.9246 Vert_Dice=0.4475
+verse066_CT-sag: shape=(98, 280, 280) FG_Dice=0.8901 Vert_Dice=0.3093
+verse070_CT-iso: shape=(160, 160, 310) FG_Dice=0.9150 Vert_Dice=0.7777
+verse083_CT-sag: shape=(61, 179, 290) FG_Dice=0.9253 Vert_Dice=0.1912
+verse085_CT-iso: shape=(182, 182, 247) FG_Dice=0.8555 Vert_Dice=0.4017
+verse089_CT-sag: shape=(83, 146, 315) FG_Dice=0.9429 Vert_Dice=0.9599
+verse092_CT-iso: shape=(431, 431, 654) FG_Dice=0.9379 Vert_Dice=0.6862
+verse101_CT-iso: shape=(350, 350, 610) FG_Dice=0.9590 Vert_Dice=0.9288
+verse108_CT-iso: shape=(494, 459, 733) FG_Dice=0.9517 Vert_Dice=0.8600
+verse119_CT-sag: shape=(43, 129, 295) FG_Dice=0.8994 Vert_Dice=0.7996
+verse130_CT-iso: shape=(174, 174, 335) FG_Dice=0.9258 Vert_Dice=0.8928
+verse131_CT-sag: shape=(44, 180, 308) FG_Dice=0.8910 Vert_Dice=0.8315
+verse138_CT-iso: shape=(371, 371, 356) FG_Dice=0.9400 Vert_Dice=0.8637
+verse143_CT-iso: shape=(163, 163, 216) FG_Dice=0.8829 Vert_Dice=0.8273
+verse149_CT-iso: shape=(162, 162, 313) FG_Dice=0.8922 Vert_Dice=0.8417
+verse154_CT-iso: shape=(512, 512, 614) FG_Dice=0.9069 Vert_Dice=0.7969
+verse217_CT-iso: shape=(222, 222, 171) FG_Dice=0.9230 Vert_Dice=0.9165
+verse236_CT-iso: shape=(369, 369, 787) FG_Dice=0.9343 Vert_Dice=0.7738
+verse260_CT-sag: shape=(61, 196, 546) FG_Dice=0.9331 Vert_Dice=0.6574
+verse271_CT-iso: shape=(221, 221, 672) FG_Dice=0.9447 Vert_Dice=0.6776
+verse414_verse241_CT-sag: shape=(48, 141, 234) FG_Dice=0.8659 Vert_Dice=0.8900
+verse414_verse273_CT-sag: shape=(44, 157, 522) FG_Dice=0.9314 Vert_Dice=0.8946
+verse416_verse247_CT-sag: shape=(46, 159, 171) FG_Dice=0.8758 Vert_Dice=0.9245
+verse416_verse279_CT-sag: shape=(91, 512, 512) FG_Dice=0.9087 Vert_Dice=0.8223
+verse417_verse277_CT-sag: shape=(48, 170, 419) FG_Dice=0.8644 Vert_Dice=0.8886
+verse417_verse278_CT-sag: shape=(71, 148, 308) FG_Dice=0.8332 Vert_Dice=0.6527
+verse502_CT-iso: shape=(512, 512, 1119) FG_Dice=0.8628 Vert_Dice=0.2470
+verse509_CT-iso: shape=(512, 512, 743) FG_Dice=0.9194 Vert_Dice=0.7185
+verse512_CT-iso: shape=(512, 512, 703) FG_Dice=0.8600 Vert_Dice=0.7708
+verse517_CT-iso: shape=(512, 512, 742) FG_Dice=0.9126 Vert_Dice=0.6118
+verse524_CT-iso: shape=(512, 512, 1570) FG_Dice=0.8882 Vert_Dice=0.5400
+verse526_CT-iso: shape=(512, 512, 863) FG_Dice=0.8873 Vert_Dice=0.8323
+verse540_CT-iso: shape=(512, 512, 737) FG_Dice=0.9020 Vert_Dice=0.6439
+verse546_CT-iso: shape=(512, 512, 435) FG_Dice=0.8967 Vert_Dice=0.9135
+verse550_CT-iso: shape=(512, 512, 558) FG_Dice=0.9318 Vert_Dice=0.7597
+verse551_CT-iso: shape=(512, 512, 711) FG_Dice=0.9248 Vert_Dice=0.5464
+verse552_CT-iso: shape=(512, 512, 735) FG_Dice=0.8970 Vert_Dice=0.5715
+verse555_CT-iso: shape=(512, 512, 654) FG_Dice=0.8711 Vert_Dice=0.7267
+verse558_CT-sag: shape=(88, 512, 2003) FG_Dice=0.9326 Vert_Dice=0.9081
+verse560_CT-iso: shape=(165, 512, 1212) FG_Dice=0.9245 Vert_Dice=0.6321
+verse563_CT-iso: shape=(583, 512, 1626) FG_Dice=0.8839 Vert_Dice=0.8516
+verse570_CT-iso: shape=(512, 512, 786) FG_Dice=0.9148 Vert_Dice=0.8195
+verse572_CT-sag: shape=(94, 512, 683) FG_Dice=0.8708 Vert_Dice=0.5272
+verse578_CT-iso: shape=(512, 512, 443) FG_Dice=0.9274 Vert_Dice=0.5101
+verse582_CT-iso: shape=(512, 512, 1320) FG_Dice=0.9135 Vert_Dice=0.4288
+verse587_CT-iso: shape=(512, 512, 697) FG_Dice=0.8718 Vert_Dice=0.7872
+verse590_CT-iso: shape=(512, 512, 568) FG_Dice=0.8521 Vert_Dice=0.5674
+verse591_CT-iso: shape=(512, 512, 521) FG_Dice=0.8919 Vert_Dice=0.1935
+verse597_CT-iso: shape=(512, 512, 516) FG_Dice=0.8889 Vert_Dice=0.8781
+verse599_CT-iso: shape=(512, 512, 1186) FG_Dice=0.8637 Vert_Dice=0.7455
+verse602_CT-iso: shape=(512, 512, 2023) FG_Dice=0.9141 Vert_Dice=0.6421
+verse604_CT-iso: shape=(512, 512, 549) FG_Dice=0.9014 Vert_Dice=0.2308
+verse607_CT-sag: shape=(157, 512, 1524) FG_Dice=0.9220 Vert_Dice=0.6208
+verse613_CT-iso: shape=(512, 512, 999) FG_Dice=0.9245 Vert_Dice=0.6589
+verse616_CT-iso: shape=(512, 512, 493) FG_Dice=0.8821 Vert_Dice=0.4039
+verse617_CT-iso: shape=(512, 512, 546) FG_Dice=0.8213 Vert_Dice=0.5289
+verse620_CT-iso: shape=(512, 512, 960) FG_Dice=0.9180 Vert_Dice=0.6692
+verse626_CT-iso: shape=(512, 512, 710) FG_Dice=0.9130 Vert_Dice=0.4892
+verse647_CT-sag: shape=(65, 512, 1101) FG_Dice=0.8727 Vert_Dice=0.7821
+verse648_CT-iso: shape=(512, 512, 240) FG_Dice=0.7969 Vert_Dice=0.6890
+verse649_CT-sag: shape=(162, 512, 1346) FG_Dice=0.9332 Vert_Dice=0.5856
+verse650_CT-iso: shape=(512, 512, 532) FG_Dice=0.7783 Vert_Dice=0.6166
+verse651_CT-iso: shape=(512, 512, 339) FG_Dice=0.8433 Vert_Dice=0.8176
+verse700_CT-sag: shape=(152, 560, 560) FG_Dice=0.9086 Vert_Dice=0.8289
+verse702_CT-sag: shape=(129, 600, 600) FG_Dice=0.8949 Vert_Dice=0.8800
+verse704_CT-iso: shape=(512, 512, 1563) FG_Dice=0.9040 Vert_Dice=0.7914
+verse706_CT-sag: shape=(110, 960, 960) FG_Dice=0.9106 Vert_Dice=0.6250
+verse708_CT-iso: shape=(512, 512, 732) FG_Dice=0.9064 Vert_Dice=0.7461
+verse710_CT-iso: shape=(512, 512, 641) FG_Dice=0.8461 Vert_Dice=0.8536
+verse712_CT-iso: shape=(512, 512, 519) FG_Dice=0.9200 Vert_Dice=0.9159
+verse714_CT-iso: shape=(512, 512, 563) FG_Dice=0.8991 Vert_Dice=0.8473
+verse716_CT-iso: shape=(512, 512, 638) FG_Dice=0.8897 Vert_Dice=0.8968
+verse718_CT-iso: shape=(512, 512, 491) FG_Dice=0.8891 Vert_Dice=0.9257
+verse751_CT-sag: shape=(107, 744, 744) FG_Dice=0.9144 Vert_Dice=0.7934
+verse752_CT-ax: shape=(512, 512, 525) FG_Dice=0.8835 Vert_Dice=0.8522
+verse754_CT-sag: shape=(127, 571, 512) FG_Dice=0.8329 Vert_Dice=0.6135
+verse756_CT-iso: shape=(512, 512, 1059) FG_Dice=0.9053 Vert_Dice=0.6833
+verse758_CT-sag: shape=(512, 512, 780) FG_Dice=0.8900 Vert_Dice=0.7708
+verse760_CT-iso: shape=(512, 512, 474) FG_Dice=0.9406 Vert_Dice=0.9305
+verse762_CT-iso: shape=(512, 512, 713) FG_Dice=0.8880 Vert_Dice=0.7574
+verse764_CT-iso: shape=(512, 512, 415) FG_Dice=0.8203 Vert_Dice=0.8621
+verse766_CT-ax: shape=(512, 512, 624) FG_Dice=0.9074 Vert_Dice=0.4148
+verse768_CT-ax: shape=(512, 512, 347) FG_Dice=0.8863 Vert_Dice=0.4605
+verse801_CT-iso: shape=(512, 512, 546) FG_Dice=0.8870 Vert_Dice=0.9135
+verse803_CT-iso: shape=(512, 512, 666) FG_Dice=0.9039 Vert_Dice=0.7116
+verse804_CT-iso: shape=(512, 512, 642) FG_Dice=0.8968 Vert_Dice=0.8576
+verse809_CT-iso: shape=(512, 512, 1359) FG_Dice=0.9176 Vert_Dice=0.8348
+verse810_CT-iso: shape=(512, 512, 805) FG_Dice=0.9167 Vert_Dice=0.8776
+verse813_CT-sag: shape=(66, 512, 1473) FG_Dice=0.9201 Vert_Dice=0.8489
+
+--- Multi-class Test Summary (scored on original masks) ---
+Volumes processed    : 103
+Mean Foreground Dice : 0.8927 (+/- 0.0362)
+Mean Vertebra Dice   : 0.7179 (+/- 0.1810)
+Worst volume (Naming): verse083_CT-sag (Vert Dice: 0.1912)
+Metrics saved to     : ./test_preds_YNET/test_metrics.csv
+==========================================
+Y-Net visualization completed successfully.
+End time: Friday 27 November 2026 09:50:07 PM IST
+==========================================
