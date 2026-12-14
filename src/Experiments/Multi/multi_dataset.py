@@ -16,39 +16,43 @@ PATCH_SHAPE = (96, 96, 160)
 # destroy every label, so never change this number without rechecking.
 FLIP_AXIS = 0
 
+DATA_ROOT = os.environ.get("DATA_ROOT", "../data/processed")
 
 class SpineDataset(Dataset):
     def __init__(
         self,
         split="train",
-        root_dir="../data/processed",
+        root_dir=None,
         transform=False,
         check_shape=True,
     ):
-        self.root_dir = root_dir
+        self.root_dir = root_dir if root_dir is not None else DATA_ROOT
         self.split = split
         self.transform = transform
         self.check_shape = check_shape
 
         self.image_paths = sorted(
-            glob.glob(os.path.join(root_dir, split, "images", "*.npy"))
+            glob.glob(os.path.join(self.root_dir, split, "images", "*.npy"))
         )
         self.mask_paths = sorted(
-            glob.glob(os.path.join(root_dir, split, "masks", "*.npy"))
+            glob.glob(os.path.join(self.root_dir, split, "masks", "*.npy"))
         )
 
         assert len(self.image_paths) == len(self.mask_paths), (
             "Mismatch between images and masks!"
         )
-        assert len(self.image_paths) > 0, f"No patches found under {root_dir}/{split}"
+        assert len(self.image_paths) > 0, (
+            f"No patches found under {self.root_dir}/{split}"
+        )
 
         if self.check_shape:
             probe = np.load(self.image_paths[0], mmap_mode="r")
             if tuple(probe.shape) != PATCH_SHAPE:
                 raise ValueError(
-                    f"Patches in {root_dir}/{split} have shape {tuple(probe.shape)} "
-                    f"but PATCH_SHAPE is {PATCH_SHAPE}. Re-run preprocessing with the "
-                    f"new patch size, or set check_shape=False to run anyway."
+                    f"Patches in {self.root_dir}/{split} have shape "
+                    f"{tuple(probe.shape)} but PATCH_SHAPE is {PATCH_SHAPE}. "
+                    f"Re-run preprocessing with the new patch size, or set "
+                    f"check_shape=False to run anyway."
                 )
 
     def __len__(self):
