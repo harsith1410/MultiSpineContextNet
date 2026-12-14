@@ -1,0 +1,85 @@
+==========================================
+Starting Attention avg visualization
+==========================================
+Job ID: 32646
+Node: cn20
+CPUs: 16
+Memory: 64 GB
+Start time: Saturday 28 November 2026 11:14:03 PM IST
+Python: Python 3.11.11
+All dependencies imported successfully
+PyTorch version: 2.15.0+cpu
+CUDA available: False
+==========================================
+Running multi_visualizations2.py
+==========================================
+--- Test inference on cpu ---
+Found 103 test CT volumes in ../../../data/raw/03_test
+GL108_CT_ax: shape=(512, 512, 175) FG_Dice=0.8702 Vert_Dice=0.7247
+GL146_CT_ax: shape=(512, 512, 204) FG_Dice=0.8539 Vert_Dice=0.7985
+GL195_CT_ax: shape=(512, 512, 195) FG_Dice=0.8566 Vert_Dice=0.7381
+GL216_CT_ax: shape=(512, 512, 162) FG_Dice=0.8356 Vert_Dice=0.7951
+GL217_CT_ax: shape=(512, 512, 204) FG_Dice=0.8402 Vert_Dice=0.8558
+GL279_CT_ax: shape=(512, 512, 373) FG_Dice=0.8977 Vert_Dice=0.3002
+GL348_CT_ax: shape=(512, 512, 171) FG_Dice=0.8271 Vert_Dice=0.7489
+GL419_CT_ax: shape=(512, 512, 195) FG_Dice=0.7833 Vert_Dice=0.7738
+GL428_CT_ax: shape=(512, 512, 192) FG_Dice=0.7727 Vert_Dice=0.5684
+GL492_CT_ax: shape=(512, 512, 199) FG_Dice=0.8121 Vert_Dice=0.8131
+verse020_CT-sag: shape=(85, 402, 402) FG_Dice=0.9054 Vert_Dice=0.5925
+verse029_CT-sag: shape=(98, 461, 599) FG_Dice=0.8976 Vert_Dice=0.8176
+verse050_CT-sag: shape=(57, 507, 660) FG_Dice=0.9010 Vert_Dice=0.5780
+verse054_CT-sag: shape=(54, 196, 196) FG_Dice=0.8989 Vert_Dice=0.8160
+verse055_CT-sag: shape=(116, 448, 583) FG_Dice=0.9068 Vert_Dice=0.2406
+verse066_CT-sag: shape=(98, 280, 280) FG_Dice=0.8807 Vert_Dice=0.6096
+verse070_CT-iso: shape=(160, 160, 310) FG_Dice=0.9093 Vert_Dice=0.6895
+verse083_CT-sag: shape=(61, 179, 290) FG_Dice=0.9295 Vert_Dice=0.2718
+verse085_CT-iso: shape=(182, 182, 247) FG_Dice=0.8622 Vert_Dice=0.4303
+verse089_CT-sag: shape=(83, 146, 315) FG_Dice=0.9415 Vert_Dice=0.9431
+verse092_CT-iso: shape=(431, 431, 654) FG_Dice=0.9187 Vert_Dice=0.4669
+verse101_CT-iso: shape=(350, 350, 610) FG_Dice=0.9493 Vert_Dice=0.8183
+verse108_CT-iso: shape=(494, 459, 733) FG_Dice=0.9309 Vert_Dice=0.7530
+verse119_CT-sag: shape=(43, 129, 295) FG_Dice=0.8646 Vert_Dice=0.6964
+verse130_CT-iso: shape=(174, 174, 335) FG_Dice=0.9054 Vert_Dice=0.8568
+verse131_CT-sag: shape=(44, 180, 308) FG_Dice=0.8726 Vert_Dice=0.7039
+verse138_CT-iso: shape=(371, 371, 356) FG_Dice=0.9350 Vert_Dice=0.8816
+verse143_CT-iso: shape=(163, 163, 216) FG_Dice=0.8687 Vert_Dice=0.4868
+verse149_CT-iso: shape=(162, 162, 313) FG_Dice=0.8914 Vert_Dice=0.7885
+verse154_CT-iso: shape=(512, 512, 614) FG_Dice=0.8913 Vert_Dice=0.6534
+verse217_CT-iso: shape=(222, 222, 171) FG_Dice=0.9172 Vert_Dice=0.8892
+verse236_CT-iso: shape=(369, 369, 787) FG_Dice=0.9077 Vert_Dice=0.6873
+verse260_CT-sag: shape=(61, 196, 546) FG_Dice=0.9294 Vert_Dice=0.7309
+verse271_CT-iso: shape=(221, 221, 672) FG_Dice=0.9270 Vert_Dice=0.5466
+verse414_verse241_CT-sag: shape=(48, 141, 234) FG_Dice=0.8622 Vert_Dice=0.7060
+verse414_verse273_CT-sag: shape=(44, 157, 522) FG_Dice=0.9290 Vert_Dice=0.8552
+verse416_verse247_CT-sag: shape=(46, 159, 171) FG_Dice=0.9039 Vert_Dice=0.8916
+verse416_verse279_CT-sag: shape=(91, 512, 512) FG_Dice=0.8977 Vert_Dice=0.7092
+verse417_verse277_CT-sag: shape=(48, 170, 419) FG_Dice=0.8511 Vert_Dice=0.7182
+verse417_verse278_CT-sag: shape=(71, 148, 308) FG_Dice=0.8334 Vert_Dice=0.6684
+verse502_CT-iso: shape=(512, 512, 1119) FG_Dice=0.8599 Vert_Dice=0.4172
+verse509_CT-iso: shape=(512, 512, 743) FG_Dice=0.9004 Vert_Dice=0.6995
+verse512_CT-iso: shape=(512, 512, 703) FG_Dice=0.8089 Vert_Dice=0.6574
+verse517_CT-iso: shape=(512, 512, 742) FG_Dice=0.9077 Vert_Dice=0.6242
+verse524_CT-iso: shape=(512, 512, 1570) FG_Dice=0.8684 Vert_Dice=0.4614
+verse526_CT-iso: shape=(512, 512, 863) FG_Dice=0.8960 Vert_Dice=0.7213
+verse540_CT-iso: shape=(512, 512, 737) FG_Dice=0.8861 Vert_Dice=0.7078
+verse546_CT-iso: shape=(512, 512, 435) FG_Dice=0.8877 Vert_Dice=0.7737
+verse550_CT-iso: shape=(512, 512, 558) FG_Dice=0.9235 Vert_Dice=0.7250
+verse551_CT-iso: shape=(512, 512, 711) FG_Dice=0.9021 Vert_Dice=0.6057
+verse552_CT-iso: shape=(512, 512, 735) FG_Dice=0.8896 Vert_Dice=0.5456
+verse555_CT-iso: shape=(512, 512, 654) FG_Dice=0.8932 Vert_Dice=0.6899
+verse558_CT-sag: shape=(88, 512, 2003) FG_Dice=0.9274 Vert_Dice=0.8002
+verse560_CT-iso: shape=(165, 512, 1212) FG_Dice=0.9174 Vert_Dice=0.6581
+verse563_CT-iso: shape=(583, 512, 1626) FG_Dice=0.8687 Vert_Dice=0.7110
+verse570_CT-iso: shape=(512, 512, 786) FG_Dice=0.9036 Vert_Dice=0.7179
+verse572_CT-sag: shape=(94, 512, 683) FG_Dice=0.8917 Vert_Dice=0.6082
+verse578_CT-iso: shape=(512, 512, 443) FG_Dice=0.9163 Vert_Dice=0.7364
+verse582_CT-iso: shape=(512, 512, 1320) FG_Dice=0.8943 Vert_Dice=0.4357
+verse587_CT-iso: shape=(512, 512, 697) FG_Dice=0.8705 Vert_Dice=0.8156
+verse590_CT-iso: shape=(512, 512, 568) FG_Dice=0.8488 Vert_Dice=0.6591
+verse591_CT-iso: shape=(512, 512, 521) FG_Dice=0.8803 Vert_Dice=0.1543
+verse597_CT-iso: shape=(512, 512, 516) FG_Dice=0.8841 Vert_Dice=0.8056
+verse599_CT-iso: shape=(512, 512, 1186) FG_Dice=0.8479 Vert_Dice=0.7181
+==========================================
+Attention avg visualization failed with exit code: 137
+End time: Sunday 29 November 2026 06:17:59 AM IST
+==========================================

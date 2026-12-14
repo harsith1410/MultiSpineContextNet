@@ -11596,3 +11596,252 @@
 2026-11-27 22:13:28 | INFO | Epoch 98 | Train Batch 1050/1070 | Loss: 0.0844 | CE: 0.0302 | Dice: 0.0542
 2026-11-27 22:13:36 | INFO | Epoch 98 | Train Batch 1060/1070 | Loss: 0.0847 | CE: 0.0205 | Dice: 0.0642
 2026-11-27 22:13:44 | INFO | Epoch 98 | Train Batch 1070/1070 | Loss: 0.0774 | CE: 0.0189 | Dice: 0.0584
+2026-11-27 22:19:20 | INFO | --------------------------------------------------
+2026-11-27 22:19:20 | INFO | Epoch 98/100 completed
+2026-11-27 22:19:20 | INFO | Train Loss       : 0.1531
+2026-11-27 22:19:20 | INFO | Validation Loss  : 0.5242
+2026-11-27 22:19:20 | INFO | Foreground Dice  : 0.9029
+2026-11-27 22:19:20 | INFO | Epoch Duration   : 19.87 minutes
+2026-11-27 22:19:20 | INFO | Learning Rate    : 0.0000000
+2026-11-27 22:19:20 | INFO | Checkpoint saved: ../../checkpoints/attn_ca_max/model_epoch_98.pth
+2026-11-27 22:19:20 | INFO | Epoch 98 finished in 19.87 minutes
+2026-11-27 22:19:20 | INFO | ============================================================
+2026-11-27 22:19:20 | INFO | Epoch 99/100 started
+2026-11-27 22:19:28 | INFO | Epoch 99 | Train Batch 10/1070 | Loss: 0.1029 | CE: 0.0183 | Dice: 0.0845
+2026-11-27 22:19:36 | INFO | Epoch 99 | Train Batch 20/1070 | Loss: 0.1453 | CE: 0.0503 | Dice: 0.0950
+2026-11-27 22:19:44 | INFO | Epoch 99 | Train Batch 30/1070 | Loss: 0.1574 | CE: 0.0502 | Dice: 0.1072
+2026-11-27 22:19:52 | INFO | Epoch 99 | Train Batch 40/1070 | Loss: 0.1144 | CE: 0.0237 | Dice: 0.0908
+2026-11-27 22:20:00 | INFO | Epoch 99 | Train Batch 50/1070 | Loss: 0.1702 | CE: 0.0608 | Dice: 0.1094
+2026-11-27 22:20:08 | INFO | Epoch 99 | Train Batch 60/1070 | Loss: 0.1697 | CE: 0.0147 | Dice: 0.1551
+2026-11-27 22:20:16 | INFO | Epoch 99 | Train Batch 70/1070 | Loss: 0.1763 | CE: 0.0357 | Dice: 0.1407
+2026-11-27 22:20:24 | INFO | Epoch 99 | Train Batch 80/1070 | Loss: 0.0734 | CE: 0.0184 | Dice: 0.0550
+2026-11-27 22:20:32 | INFO | Epoch 99 | Train Batch 90/1070 | Loss: 0.1703 | CE: 0.1027 | Dice: 0.0676
+2026-11-27 22:20:40 | INFO | Epoch 99 | Train Batch 100/1070 | Loss: 0.1499 | CE: 0.0414 | Dice: 0.1085
+2026-11-27 22:20:48 | INFO | Epoch 99 | Train Batch 110/1070 | Loss: 0.1130 | CE: 0.0279 | Dice: 0.0851
+2026-11-27 22:20:56 | INFO | Epoch 99 | Train Batch 120/1070 | Loss: 0.0956 | CE: 0.0288 | Dice: 0.0667
+2026-11-27 22:21:04 | INFO | Epoch 99 | Train Batch 130/1070 | Loss: 0.1018 | CE: 0.0089 | Dice: 0.0929
+2026-11-27 22:21:12 | INFO | Epoch 99 | Train Batch 140/1070 | Loss: 0.1620 | CE: 0.0169 | Dice: 0.1451
+2026-11-27 22:21:20 | INFO | Epoch 99 | Train Batch 150/1070 | Loss: 0.1783 | CE: 0.0325 | Dice: 0.1457
+2026-11-27 22:21:28 | INFO | Epoch 99 | Train Batch 160/1070 | Loss: 0.3346 | CE: 0.0696 | Dice: 0.2650
+2026-11-27 22:21:36 | INFO | Epoch 99 | Train Batch 170/1070 | Loss: 0.1495 | CE: 0.0243 | Dice: 0.1253
+2026-11-27 22:21:44 | INFO | Epoch 99 | Train Batch 180/1070 | Loss: 0.1247 | CE: 0.0301 | Dice: 0.0946
+2026-11-27 22:21:52 | INFO | Epoch 99 | Train Batch 190/1070 | Loss: 0.1437 | CE: 0.0255 | Dice: 0.1182
+2026-11-27 22:22:00 | INFO | Epoch 99 | Train Batch 200/1070 | Loss: 0.0820 | CE: 0.0116 | Dice: 0.0704
+2026-11-27 22:22:08 | INFO | Epoch 99 | Train Batch 210/1070 | Loss: 0.1833 | CE: 0.0321 | Dice: 0.1512
+2026-11-27 22:22:16 | INFO | Epoch 99 | Train Batch 220/1070 | Loss: 0.0723 | CE: 0.0170 | Dice: 0.0553
+2026-11-27 22:22:24 | INFO | Epoch 99 | Train Batch 230/1070 | Loss: 0.0713 | CE: 0.0183 | Dice: 0.0530
+2026-11-27 22:22:32 | INFO | Epoch 99 | Train Batch 240/1070 | Loss: 0.1051 | CE: 0.0309 | Dice: 0.0741
+2026-11-27 22:22:40 | INFO | Epoch 99 | Train Batch 250/1070 | Loss: 0.2127 | CE: 0.0341 | Dice: 0.1786
+2026-11-27 22:22:48 | INFO | Epoch 99 | Train Batch 260/1070 | Loss: 0.2123 | CE: 0.0947 | Dice: 0.1176
+2026-11-27 22:22:56 | INFO | Epoch 99 | Train Batch 270/1070 | Loss: 0.1172 | CE: 0.0360 | Dice: 0.0812
+2026-11-27 22:23:04 | INFO | Epoch 99 | Train Batch 280/1070 | Loss: 0.0744 | CE: 0.0039 | Dice: 0.0706
+2026-11-27 22:23:12 | INFO | Epoch 99 | Train Batch 290/1070 | Loss: 0.1325 | CE: 0.0553 | Dice: 0.0773
+2026-11-27 22:23:20 | INFO | Epoch 99 | Train Batch 300/1070 | Loss: 0.0590 | CE: 0.0090 | Dice: 0.0500
+2026-11-27 22:23:28 | INFO | Epoch 99 | Train Batch 310/1070 | Loss: 0.1950 | CE: 0.0598 | Dice: 0.1352
+2026-11-27 22:23:36 | INFO | Epoch 99 | Train Batch 320/1070 | Loss: 0.1193 | CE: 0.0253 | Dice: 0.0940
+2026-11-27 22:23:44 | INFO | Epoch 99 | Train Batch 330/1070 | Loss: 0.0561 | CE: 0.0133 | Dice: 0.0428
+2026-11-27 22:23:52 | INFO | Epoch 99 | Train Batch 340/1070 | Loss: 0.1299 | CE: 0.0283 | Dice: 0.1016
+2026-11-27 22:24:00 | INFO | Epoch 99 | Train Batch 350/1070 | Loss: 0.1212 | CE: 0.0015 | Dice: 0.1197
+2026-11-27 22:24:08 | INFO | Epoch 99 | Train Batch 360/1070 | Loss: 0.0001 | CE: 0.0001 | Dice: -0.0000
+2026-11-27 22:24:16 | INFO | Epoch 99 | Train Batch 370/1070 | Loss: 0.0954 | CE: 0.0150 | Dice: 0.0804
+2026-11-27 22:24:24 | INFO | Epoch 99 | Train Batch 380/1070 | Loss: 0.1779 | CE: 0.0381 | Dice: 0.1398
+2026-11-27 22:24:32 | INFO | Epoch 99 | Train Batch 390/1070 | Loss: 0.1504 | CE: 0.0645 | Dice: 0.0858
+2026-11-27 22:24:40 | INFO | Epoch 99 | Train Batch 400/1070 | Loss: 0.1296 | CE: 0.0274 | Dice: 0.1022
+2026-11-27 22:24:48 | INFO | Epoch 99 | Train Batch 410/1070 | Loss: 0.1608 | CE: 0.0180 | Dice: 0.1428
+2026-11-27 22:24:56 | INFO | Epoch 99 | Train Batch 420/1070 | Loss: 0.2294 | CE: 0.0377 | Dice: 0.1917
+2026-11-27 22:25:04 | INFO | Epoch 99 | Train Batch 430/1070 | Loss: 0.1452 | CE: 0.0258 | Dice: 0.1194
+2026-11-27 22:25:12 | INFO | Epoch 99 | Train Batch 440/1070 | Loss: 0.2017 | CE: 0.0232 | Dice: 0.1785
+2026-11-27 22:25:20 | INFO | Epoch 99 | Train Batch 450/1070 | Loss: 0.1722 | CE: 0.0288 | Dice: 0.1434
+2026-11-27 22:25:28 | INFO | Epoch 99 | Train Batch 460/1070 | Loss: 0.3677 | CE: 0.0515 | Dice: 0.3161
+2026-11-27 22:25:36 | INFO | Epoch 99 | Train Batch 470/1070 | Loss: 0.1859 | CE: 0.0590 | Dice: 0.1269
+2026-11-27 22:25:44 | INFO | Epoch 99 | Train Batch 480/1070 | Loss: 0.1364 | CE: 0.0241 | Dice: 0.1124
+2026-11-27 22:25:52 | INFO | Epoch 99 | Train Batch 490/1070 | Loss: 0.2503 | CE: 0.0583 | Dice: 0.1920
+2026-11-27 22:26:00 | INFO | Epoch 99 | Train Batch 500/1070 | Loss: 0.0846 | CE: 0.0241 | Dice: 0.0604
+2026-11-27 22:26:08 | INFO | Epoch 99 | Train Batch 510/1070 | Loss: 0.0791 | CE: 0.0131 | Dice: 0.0661
+2026-11-27 22:26:16 | INFO | Epoch 99 | Train Batch 520/1070 | Loss: 0.0925 | CE: 0.0307 | Dice: 0.0618
+2026-11-27 22:26:24 | INFO | Epoch 99 | Train Batch 530/1070 | Loss: 0.0877 | CE: 0.0203 | Dice: 0.0674
+2026-11-27 22:26:32 | INFO | Epoch 99 | Train Batch 540/1070 | Loss: 0.0900 | CE: 0.0263 | Dice: 0.0637
+2026-11-27 22:26:40 | INFO | Epoch 99 | Train Batch 550/1070 | Loss: 0.2299 | CE: 0.0678 | Dice: 0.1621
+2026-11-27 22:26:48 | INFO | Epoch 99 | Train Batch 560/1070 | Loss: 0.2010 | CE: 0.0134 | Dice: 0.1876
+2026-11-27 22:26:56 | INFO | Epoch 99 | Train Batch 570/1070 | Loss: 0.0927 | CE: 0.0299 | Dice: 0.0628
+2026-11-27 22:27:04 | INFO | Epoch 99 | Train Batch 580/1070 | Loss: 0.0824 | CE: 0.0101 | Dice: 0.0723
+2026-11-27 22:27:12 | INFO | Epoch 99 | Train Batch 590/1070 | Loss: 0.1569 | CE: 0.0306 | Dice: 0.1263
+2026-11-27 22:27:20 | INFO | Epoch 99 | Train Batch 600/1070 | Loss: 0.2617 | CE: 0.1136 | Dice: 0.1481
+2026-11-27 22:27:28 | INFO | Epoch 99 | Train Batch 610/1070 | Loss: 0.0857 | CE: 0.0141 | Dice: 0.0716
+2026-11-27 22:27:36 | INFO | Epoch 99 | Train Batch 620/1070 | Loss: 0.1896 | CE: 0.0277 | Dice: 0.1620
+2026-11-27 22:27:44 | INFO | Epoch 99 | Train Batch 630/1070 | Loss: 0.1267 | CE: 0.0334 | Dice: 0.0933
+2026-11-27 22:27:52 | INFO | Epoch 99 | Train Batch 640/1070 | Loss: 0.0640 | CE: 0.0234 | Dice: 0.0407
+2026-11-27 22:28:00 | INFO | Epoch 99 | Train Batch 650/1070 | Loss: 0.1403 | CE: 0.0299 | Dice: 0.1104
+2026-11-27 22:28:08 | INFO | Epoch 99 | Train Batch 660/1070 | Loss: 0.0930 | CE: 0.0214 | Dice: 0.0716
+2026-11-27 22:28:16 | INFO | Epoch 99 | Train Batch 670/1070 | Loss: 0.1630 | CE: 0.0573 | Dice: 0.1057
+2026-11-27 22:28:24 | INFO | Epoch 99 | Train Batch 680/1070 | Loss: 0.1166 | CE: 0.0062 | Dice: 0.1104
+2026-11-27 22:28:32 | INFO | Epoch 99 | Train Batch 690/1070 | Loss: 0.0902 | CE: 0.0222 | Dice: 0.0679
+2026-11-27 22:28:40 | INFO | Epoch 99 | Train Batch 700/1070 | Loss: 0.0767 | CE: 0.0242 | Dice: 0.0526
+2026-11-27 22:28:48 | INFO | Epoch 99 | Train Batch 710/1070 | Loss: 0.0764 | CE: 0.0243 | Dice: 0.0520
+2026-11-27 22:28:56 | INFO | Epoch 99 | Train Batch 720/1070 | Loss: 0.0766 | CE: 0.0189 | Dice: 0.0577
+2026-11-27 22:29:04 | INFO | Epoch 99 | Train Batch 730/1070 | Loss: 0.1395 | CE: 0.0291 | Dice: 0.1104
+2026-11-27 22:29:12 | INFO | Epoch 99 | Train Batch 740/1070 | Loss: 0.1220 | CE: 0.0723 | Dice: 0.0497
+2026-11-27 22:29:20 | INFO | Epoch 99 | Train Batch 750/1070 | Loss: 0.1423 | CE: 0.0241 | Dice: 0.1182
+2026-11-27 22:29:28 | INFO | Epoch 99 | Train Batch 760/1070 | Loss: 0.1017 | CE: 0.0312 | Dice: 0.0705
+2026-11-27 22:29:36 | INFO | Epoch 99 | Train Batch 770/1070 | Loss: 0.1004 | CE: 0.0233 | Dice: 0.0772
+2026-11-27 22:29:44 | INFO | Epoch 99 | Train Batch 780/1070 | Loss: 0.0783 | CE: 0.0181 | Dice: 0.0602
+2026-11-27 22:29:52 | INFO | Epoch 99 | Train Batch 790/1070 | Loss: 0.0954 | CE: 0.0312 | Dice: 0.0642
+2026-11-27 22:30:00 | INFO | Epoch 99 | Train Batch 800/1070 | Loss: 0.0910 | CE: 0.0218 | Dice: 0.0692
+2026-11-27 22:30:08 | INFO | Epoch 99 | Train Batch 810/1070 | Loss: 0.1471 | CE: 0.0571 | Dice: 0.0900
+2026-11-27 22:30:16 | INFO | Epoch 99 | Train Batch 820/1070 | Loss: 0.2470 | CE: 0.0320 | Dice: 0.2150
+2026-11-27 22:30:24 | INFO | Epoch 99 | Train Batch 830/1070 | Loss: 0.1083 | CE: 0.0195 | Dice: 0.0888
+2026-11-27 22:30:32 | INFO | Epoch 99 | Train Batch 840/1070 | Loss: 0.1362 | CE: 0.0463 | Dice: 0.0899
+2026-11-27 22:30:40 | INFO | Epoch 99 | Train Batch 850/1070 | Loss: 0.0900 | CE: 0.0214 | Dice: 0.0686
+2026-11-27 22:30:48 | INFO | Epoch 99 | Train Batch 860/1070 | Loss: 0.1963 | CE: 0.0822 | Dice: 0.1142
+2026-11-27 22:30:56 | INFO | Epoch 99 | Train Batch 870/1070 | Loss: 0.1874 | CE: 0.0232 | Dice: 0.1642
+2026-11-27 22:31:04 | INFO | Epoch 99 | Train Batch 880/1070 | Loss: 0.0769 | CE: 0.0090 | Dice: 0.0679
+2026-11-27 22:31:12 | INFO | Epoch 99 | Train Batch 890/1070 | Loss: 0.1338 | CE: 0.0511 | Dice: 0.0827
+2026-11-27 22:31:20 | INFO | Epoch 99 | Train Batch 900/1070 | Loss: 0.1259 | CE: 0.0228 | Dice: 0.1030
+2026-11-27 22:31:28 | INFO | Epoch 99 | Train Batch 910/1070 | Loss: 0.1824 | CE: 0.0489 | Dice: 0.1335
+2026-11-27 22:31:36 | INFO | Epoch 99 | Train Batch 920/1070 | Loss: 0.1328 | CE: 0.0189 | Dice: 0.1139
+2026-11-27 22:31:44 | INFO | Epoch 99 | Train Batch 930/1070 | Loss: 0.1604 | CE: 0.0314 | Dice: 0.1290
+2026-11-27 22:31:52 | INFO | Epoch 99 | Train Batch 940/1070 | Loss: 0.1224 | CE: 0.0317 | Dice: 0.0907
+2026-11-27 22:32:00 | INFO | Epoch 99 | Train Batch 950/1070 | Loss: 0.1488 | CE: 0.0111 | Dice: 0.1378
+2026-11-27 22:32:08 | INFO | Epoch 99 | Train Batch 960/1070 | Loss: 0.1131 | CE: 0.0244 | Dice: 0.0887
+2026-11-27 22:32:16 | INFO | Epoch 99 | Train Batch 970/1070 | Loss: 0.1116 | CE: 0.0284 | Dice: 0.0832
+2026-11-27 22:32:24 | INFO | Epoch 99 | Train Batch 980/1070 | Loss: 0.0814 | CE: 0.0175 | Dice: 0.0639
+2026-11-27 22:32:32 | INFO | Epoch 99 | Train Batch 990/1070 | Loss: 0.1608 | CE: 0.0301 | Dice: 0.1308
+2026-11-27 22:32:40 | INFO | Epoch 99 | Train Batch 1000/1070 | Loss: 0.1600 | CE: 0.0386 | Dice: 0.1214
+2026-11-27 22:32:48 | INFO | Epoch 99 | Train Batch 1010/1070 | Loss: 0.1016 | CE: 0.0306 | Dice: 0.0710
+2026-11-27 22:32:56 | INFO | Epoch 99 | Train Batch 1020/1070 | Loss: 0.1420 | CE: 0.0218 | Dice: 0.1202
+2026-11-27 22:33:04 | INFO | Epoch 99 | Train Batch 1030/1070 | Loss: 0.0479 | CE: 0.0144 | Dice: 0.0334
+2026-11-27 22:33:12 | INFO | Epoch 99 | Train Batch 1040/1070 | Loss: 0.1130 | CE: 0.0155 | Dice: 0.0975
+2026-11-27 22:33:20 | INFO | Epoch 99 | Train Batch 1050/1070 | Loss: 0.2652 | CE: 0.0417 | Dice: 0.2235
+2026-11-27 22:33:28 | INFO | Epoch 99 | Train Batch 1060/1070 | Loss: 0.0788 | CE: 0.0239 | Dice: 0.0550
+2026-11-27 22:33:36 | INFO | Epoch 99 | Train Batch 1070/1070 | Loss: 0.3223 | CE: 0.0457 | Dice: 0.2766
+2026-11-27 22:39:12 | INFO | --------------------------------------------------
+2026-11-27 22:39:12 | INFO | Epoch 99/100 completed
+2026-11-27 22:39:12 | INFO | Train Loss       : 0.1524
+2026-11-27 22:39:12 | INFO | Validation Loss  : 0.5180
+2026-11-27 22:39:12 | INFO | Foreground Dice  : 0.9039
+2026-11-27 22:39:12 | INFO | Epoch Duration   : 19.87 minutes
+2026-11-27 22:39:12 | INFO | Learning Rate    : 0.0000000
+2026-11-27 22:39:12 | INFO | Checkpoint saved: ../../checkpoints/attn_ca_max/model_epoch_99.pth
+2026-11-27 22:39:12 | INFO | Epoch 99 finished in 19.87 minutes
+2026-11-27 22:39:12 | INFO | ============================================================
+2026-11-27 22:39:12 | INFO | Epoch 100/100 started
+2026-11-27 22:39:20 | INFO | Epoch 100 | Train Batch 10/1070 | Loss: 0.0669 | CE: 0.0113 | Dice: 0.0556
+2026-11-27 22:39:28 | INFO | Epoch 100 | Train Batch 20/1070 | Loss: 0.1959 | CE: 0.0449 | Dice: 0.1511
+2026-11-27 22:39:36 | INFO | Epoch 100 | Train Batch 30/1070 | Loss: 0.1343 | CE: 0.0457 | Dice: 0.0886
+2026-11-27 22:39:44 | INFO | Epoch 100 | Train Batch 40/1070 | Loss: 0.1224 | CE: 0.0340 | Dice: 0.0884
+2026-11-27 22:39:52 | INFO | Epoch 100 | Train Batch 50/1070 | Loss: 0.0891 | CE: 0.0339 | Dice: 0.0553
+2026-11-27 22:40:00 | INFO | Epoch 100 | Train Batch 60/1070 | Loss: 0.1878 | CE: 0.0156 | Dice: 0.1722
+2026-11-27 22:40:08 | INFO | Epoch 100 | Train Batch 70/1070 | Loss: 0.1157 | CE: 0.0285 | Dice: 0.0872
+2026-11-27 22:40:16 | INFO | Epoch 100 | Train Batch 80/1070 | Loss: 0.3593 | CE: 0.0064 | Dice: 0.3529
+2026-11-27 22:40:24 | INFO | Epoch 100 | Train Batch 90/1070 | Loss: 0.1933 | CE: 0.0485 | Dice: 0.1448
+2026-11-27 22:40:32 | INFO | Epoch 100 | Train Batch 100/1070 | Loss: 0.0951 | CE: 0.0186 | Dice: 0.0764
+2026-11-27 22:40:40 | INFO | Epoch 100 | Train Batch 110/1070 | Loss: 0.2144 | CE: 0.0362 | Dice: 0.1782
+2026-11-27 22:40:48 | INFO | Epoch 100 | Train Batch 120/1070 | Loss: 0.1676 | CE: 0.0149 | Dice: 0.1527
+2026-11-27 22:40:56 | INFO | Epoch 100 | Train Batch 130/1070 | Loss: 0.0900 | CE: 0.0185 | Dice: 0.0716
+2026-11-27 22:41:04 | INFO | Epoch 100 | Train Batch 140/1070 | Loss: 0.0677 | CE: 0.0126 | Dice: 0.0551
+2026-11-27 22:41:12 | INFO | Epoch 100 | Train Batch 150/1070 | Loss: 0.0667 | CE: 0.0130 | Dice: 0.0537
+2026-11-27 22:41:20 | INFO | Epoch 100 | Train Batch 160/1070 | Loss: 0.1149 | CE: 0.0213 | Dice: 0.0936
+2026-11-27 22:41:28 | INFO | Epoch 100 | Train Batch 170/1070 | Loss: 0.1566 | CE: 0.0217 | Dice: 0.1350
+2026-11-27 22:41:36 | INFO | Epoch 100 | Train Batch 180/1070 | Loss: 0.2856 | CE: 0.1007 | Dice: 0.1849
+2026-11-27 22:41:44 | INFO | Epoch 100 | Train Batch 190/1070 | Loss: 0.2546 | CE: 0.0267 | Dice: 0.2278
+2026-11-27 22:41:52 | INFO | Epoch 100 | Train Batch 200/1070 | Loss: 0.2826 | CE: 0.0358 | Dice: 0.2468
+2026-11-27 22:42:00 | INFO | Epoch 100 | Train Batch 210/1070 | Loss: 0.1325 | CE: 0.0378 | Dice: 0.0948
+2026-11-27 22:42:08 | INFO | Epoch 100 | Train Batch 220/1070 | Loss: 0.0963 | CE: 0.0222 | Dice: 0.0741
+2026-11-27 22:42:16 | INFO | Epoch 100 | Train Batch 230/1070 | Loss: 0.2276 | CE: 0.0770 | Dice: 0.1506
+2026-11-27 22:42:24 | INFO | Epoch 100 | Train Batch 240/1070 | Loss: 0.0885 | CE: 0.0229 | Dice: 0.0656
+2026-11-27 22:42:32 | INFO | Epoch 100 | Train Batch 250/1070 | Loss: 0.1970 | CE: 0.0492 | Dice: 0.1478
+2026-11-27 22:42:40 | INFO | Epoch 100 | Train Batch 260/1070 | Loss: 0.1220 | CE: 0.0263 | Dice: 0.0958
+2026-11-27 22:42:48 | INFO | Epoch 100 | Train Batch 270/1070 | Loss: 0.1400 | CE: 0.0369 | Dice: 0.1031
+2026-11-27 22:42:56 | INFO | Epoch 100 | Train Batch 280/1070 | Loss: 0.2441 | CE: 0.0502 | Dice: 0.1939
+2026-11-27 22:43:04 | INFO | Epoch 100 | Train Batch 290/1070 | Loss: 0.3241 | CE: 0.0229 | Dice: 0.3013
+2026-11-27 22:43:12 | INFO | Epoch 100 | Train Batch 300/1070 | Loss: 0.1227 | CE: 0.0279 | Dice: 0.0949
+2026-11-27 22:43:20 | INFO | Epoch 100 | Train Batch 310/1070 | Loss: 0.1496 | CE: 0.0294 | Dice: 0.1201
+2026-11-27 22:43:28 | INFO | Epoch 100 | Train Batch 320/1070 | Loss: 0.1284 | CE: 0.0442 | Dice: 0.0842
+2026-11-27 22:43:36 | INFO | Epoch 100 | Train Batch 330/1070 | Loss: 0.1306 | CE: 0.0261 | Dice: 0.1046
+2026-11-27 22:43:44 | INFO | Epoch 100 | Train Batch 340/1070 | Loss: 0.1002 | CE: 0.0181 | Dice: 0.0821
+2026-11-27 22:43:52 | INFO | Epoch 100 | Train Batch 350/1070 | Loss: 0.3372 | CE: 0.0234 | Dice: 0.3137
+2026-11-27 22:44:00 | INFO | Epoch 100 | Train Batch 360/1070 | Loss: 0.2317 | CE: 0.0856 | Dice: 0.1461
+2026-11-27 22:44:08 | INFO | Epoch 100 | Train Batch 370/1070 | Loss: 0.1283 | CE: 0.0203 | Dice: 0.1080
+2026-11-27 22:44:16 | INFO | Epoch 100 | Train Batch 380/1070 | Loss: 0.0795 | CE: 0.0308 | Dice: 0.0488
+2026-11-27 22:44:24 | INFO | Epoch 100 | Train Batch 390/1070 | Loss: 0.4280 | CE: 0.0476 | Dice: 0.3804
+2026-11-27 22:44:32 | INFO | Epoch 100 | Train Batch 400/1070 | Loss: 0.0872 | CE: 0.0147 | Dice: 0.0725
+2026-11-27 22:44:40 | INFO | Epoch 100 | Train Batch 410/1070 | Loss: 0.2465 | CE: 0.0177 | Dice: 0.2288
+2026-11-27 22:44:48 | INFO | Epoch 100 | Train Batch 420/1070 | Loss: 0.1810 | CE: 0.0184 | Dice: 0.1625
+2026-11-27 22:44:56 | INFO | Epoch 100 | Train Batch 430/1070 | Loss: 0.1331 | CE: 0.0217 | Dice: 0.1114
+2026-11-27 22:45:04 | INFO | Epoch 100 | Train Batch 440/1070 | Loss: 0.1016 | CE: 0.0143 | Dice: 0.0874
+2026-11-27 22:45:12 | INFO | Epoch 100 | Train Batch 450/1070 | Loss: 0.1086 | CE: 0.0257 | Dice: 0.0829
+2026-11-27 22:45:20 | INFO | Epoch 100 | Train Batch 460/1070 | Loss: 0.1908 | CE: 0.0252 | Dice: 0.1657
+2026-11-27 22:45:28 | INFO | Epoch 100 | Train Batch 470/1070 | Loss: 0.1820 | CE: 0.0444 | Dice: 0.1376
+2026-11-27 22:45:36 | INFO | Epoch 100 | Train Batch 480/1070 | Loss: 0.2022 | CE: 0.0528 | Dice: 0.1493
+2026-11-27 22:45:44 | INFO | Epoch 100 | Train Batch 490/1070 | Loss: 0.0429 | CE: 0.0090 | Dice: 0.0339
+2026-11-27 22:45:52 | INFO | Epoch 100 | Train Batch 500/1070 | Loss: 0.1159 | CE: 0.0256 | Dice: 0.0904
+2026-11-27 22:46:00 | INFO | Epoch 100 | Train Batch 510/1070 | Loss: 0.0895 | CE: 0.0260 | Dice: 0.0635
+2026-11-27 22:46:08 | INFO | Epoch 100 | Train Batch 520/1070 | Loss: 0.0738 | CE: 0.0278 | Dice: 0.0460
+2026-11-27 22:46:16 | INFO | Epoch 100 | Train Batch 530/1070 | Loss: 0.1476 | CE: 0.0925 | Dice: 0.0550
+2026-11-27 22:46:24 | INFO | Epoch 100 | Train Batch 540/1070 | Loss: 0.1006 | CE: 0.0324 | Dice: 0.0682
+2026-11-27 22:46:32 | INFO | Epoch 100 | Train Batch 550/1070 | Loss: 0.0951 | CE: 0.0187 | Dice: 0.0763
+2026-11-27 22:46:40 | INFO | Epoch 100 | Train Batch 560/1070 | Loss: 0.2969 | CE: 0.1236 | Dice: 0.1734
+2026-11-27 22:46:48 | INFO | Epoch 100 | Train Batch 570/1070 | Loss: 0.1646 | CE: 0.0534 | Dice: 0.1112
+2026-11-27 22:46:56 | INFO | Epoch 100 | Train Batch 580/1070 | Loss: 0.0614 | CE: 0.0141 | Dice: 0.0472
+2026-11-27 22:47:04 | INFO | Epoch 100 | Train Batch 590/1070 | Loss: 0.1896 | CE: 0.0673 | Dice: 0.1223
+2026-11-27 22:47:12 | INFO | Epoch 100 | Train Batch 600/1070 | Loss: 0.1446 | CE: 0.0314 | Dice: 0.1132
+2026-11-27 22:47:20 | INFO | Epoch 100 | Train Batch 610/1070 | Loss: 0.1500 | CE: 0.0374 | Dice: 0.1127
+2026-11-27 22:47:28 | INFO | Epoch 100 | Train Batch 620/1070 | Loss: 0.1720 | CE: 0.0243 | Dice: 0.1477
+2026-11-27 22:47:36 | INFO | Epoch 100 | Train Batch 630/1070 | Loss: 0.1281 | CE: 0.0330 | Dice: 0.0951
+2026-11-27 22:47:44 | INFO | Epoch 100 | Train Batch 640/1070 | Loss: 0.1778 | CE: 0.0662 | Dice: 0.1116
+2026-11-27 22:47:52 | INFO | Epoch 100 | Train Batch 650/1070 | Loss: 0.3069 | CE: 0.0214 | Dice: 0.2856
+2026-11-27 22:48:00 | INFO | Epoch 100 | Train Batch 660/1070 | Loss: 0.2535 | CE: 0.0264 | Dice: 0.2272
+2026-11-27 22:48:08 | INFO | Epoch 100 | Train Batch 670/1070 | Loss: 0.1508 | CE: 0.0283 | Dice: 0.1226
+2026-11-27 22:48:16 | INFO | Epoch 100 | Train Batch 680/1070 | Loss: 0.1279 | CE: 0.0173 | Dice: 0.1106
+2026-11-27 22:48:24 | INFO | Epoch 100 | Train Batch 690/1070 | Loss: 0.1353 | CE: 0.0117 | Dice: 0.1235
+2026-11-27 22:48:32 | INFO | Epoch 100 | Train Batch 700/1070 | Loss: 0.0022 | CE: 0.0022 | Dice: -0.0000
+2026-11-27 22:48:40 | INFO | Epoch 100 | Train Batch 710/1070 | Loss: 0.2160 | CE: 0.0124 | Dice: 0.2036
+2026-11-27 22:48:48 | INFO | Epoch 100 | Train Batch 720/1070 | Loss: 0.0675 | CE: 0.0255 | Dice: 0.0420
+2026-11-27 22:48:56 | INFO | Epoch 100 | Train Batch 730/1070 | Loss: 0.8333 | CE: 0.1253 | Dice: 0.7079
+2026-11-27 22:49:04 | INFO | Epoch 100 | Train Batch 740/1070 | Loss: 0.1254 | CE: 0.0284 | Dice: 0.0970
+2026-11-27 22:49:12 | INFO | Epoch 100 | Train Batch 750/1070 | Loss: 0.1643 | CE: 0.0451 | Dice: 0.1192
+2026-11-27 22:49:20 | INFO | Epoch 100 | Train Batch 760/1070 | Loss: 0.2828 | CE: 0.0179 | Dice: 0.2649
+2026-11-27 22:49:28 | INFO | Epoch 100 | Train Batch 770/1070 | Loss: 0.2873 | CE: 0.0373 | Dice: 0.2500
+2026-11-27 22:49:36 | INFO | Epoch 100 | Train Batch 780/1070 | Loss: 0.1198 | CE: 0.0311 | Dice: 0.0888
+2026-11-27 22:49:44 | INFO | Epoch 100 | Train Batch 790/1070 | Loss: 0.1091 | CE: 0.0251 | Dice: 0.0840
+2026-11-27 22:49:52 | INFO | Epoch 100 | Train Batch 800/1070 | Loss: 0.0939 | CE: 0.0105 | Dice: 0.0835
+2026-11-27 22:50:00 | INFO | Epoch 100 | Train Batch 810/1070 | Loss: 0.1365 | CE: 0.0399 | Dice: 0.0966
+2026-11-27 22:50:08 | INFO | Epoch 100 | Train Batch 820/1070 | Loss: 0.3176 | CE: 0.0237 | Dice: 0.2939
+2026-11-27 22:50:16 | INFO | Epoch 100 | Train Batch 830/1070 | Loss: 0.1781 | CE: 0.0411 | Dice: 0.1370
+2026-11-27 22:50:24 | INFO | Epoch 100 | Train Batch 840/1070 | Loss: 0.1071 | CE: 0.0180 | Dice: 0.0890
+2026-11-27 22:50:32 | INFO | Epoch 100 | Train Batch 850/1070 | Loss: 0.0893 | CE: 0.0177 | Dice: 0.0716
+2026-11-27 22:50:40 | INFO | Epoch 100 | Train Batch 860/1070 | Loss: 0.1708 | CE: 0.0384 | Dice: 0.1324
+2026-11-27 22:50:48 | INFO | Epoch 100 | Train Batch 870/1070 | Loss: 0.5289 | CE: 0.0118 | Dice: 0.5171
+2026-11-27 22:50:56 | INFO | Epoch 100 | Train Batch 880/1070 | Loss: 0.0598 | CE: 0.0190 | Dice: 0.0409
+2026-11-27 22:51:04 | INFO | Epoch 100 | Train Batch 890/1070 | Loss: 0.0696 | CE: 0.0211 | Dice: 0.0486
+2026-11-27 22:51:12 | INFO | Epoch 100 | Train Batch 900/1070 | Loss: 0.2443 | CE: 0.0266 | Dice: 0.2177
+2026-11-27 22:51:20 | INFO | Epoch 100 | Train Batch 910/1070 | Loss: 0.1071 | CE: 0.0296 | Dice: 0.0775
+2026-11-27 22:51:28 | INFO | Epoch 100 | Train Batch 920/1070 | Loss: 0.1109 | CE: 0.0143 | Dice: 0.0965
+2026-11-27 22:51:36 | INFO | Epoch 100 | Train Batch 930/1070 | Loss: 0.1366 | CE: 0.0308 | Dice: 0.1058
+2026-11-27 22:51:44 | INFO | Epoch 100 | Train Batch 940/1070 | Loss: 0.3370 | CE: 0.0714 | Dice: 0.2656
+2026-11-27 22:51:52 | INFO | Epoch 100 | Train Batch 950/1070 | Loss: 0.2338 | CE: 0.0997 | Dice: 0.1341
+2026-11-27 22:52:00 | INFO | Epoch 100 | Train Batch 960/1070 | Loss: 0.1851 | CE: 0.0509 | Dice: 0.1341
+2026-11-27 22:52:08 | INFO | Epoch 100 | Train Batch 970/1070 | Loss: 0.1785 | CE: 0.0214 | Dice: 0.1571
+2026-11-27 22:52:16 | INFO | Epoch 100 | Train Batch 980/1070 | Loss: 0.1326 | CE: 0.0305 | Dice: 0.1022
+2026-11-27 22:52:24 | INFO | Epoch 100 | Train Batch 990/1070 | Loss: 0.1655 | CE: 0.0353 | Dice: 0.1302
+2026-11-27 22:52:32 | INFO | Epoch 100 | Train Batch 1000/1070 | Loss: 0.1953 | CE: 0.0317 | Dice: 0.1636
+2026-11-27 22:52:40 | INFO | Epoch 100 | Train Batch 1010/1070 | Loss: 0.0896 | CE: 0.0118 | Dice: 0.0779
+2026-11-27 22:52:48 | INFO | Epoch 100 | Train Batch 1020/1070 | Loss: 0.1284 | CE: 0.0177 | Dice: 0.1106
+2026-11-27 22:52:56 | INFO | Epoch 100 | Train Batch 1030/1070 | Loss: 0.1164 | CE: 0.0244 | Dice: 0.0920
+2026-11-27 22:53:04 | INFO | Epoch 100 | Train Batch 1040/1070 | Loss: 0.1605 | CE: 0.0284 | Dice: 0.1321
+2026-11-27 22:53:12 | INFO | Epoch 100 | Train Batch 1050/1070 | Loss: 0.1042 | CE: 0.0260 | Dice: 0.0783
+2026-11-27 22:53:20 | INFO | Epoch 100 | Train Batch 1060/1070 | Loss: 0.0888 | CE: 0.0157 | Dice: 0.0732
+2026-11-27 22:53:28 | INFO | Epoch 100 | Train Batch 1070/1070 | Loss: 0.2630 | CE: 0.0381 | Dice: 0.2248
+2026-11-27 22:59:04 | INFO | --------------------------------------------------
+2026-11-27 22:59:04 | INFO | Epoch 100/100 completed
+2026-11-27 22:59:04 | INFO | Train Loss       : 0.1522
+2026-11-27 22:59:04 | INFO | Validation Loss  : 0.5188
+2026-11-27 22:59:04 | INFO | Foreground Dice  : 0.9061
+2026-11-27 22:59:04 | INFO | Epoch Duration   : 19.86 minutes
+2026-11-27 22:59:04 | INFO | Learning Rate    : 0.0000000
+2026-11-27 22:59:04 | INFO | Checkpoint saved: ../../checkpoints/attn_ca_max/model_epoch_100.pth
+2026-11-27 22:59:04 | INFO | Epoch 100 finished in 19.86 minutes
+2026-11-27 22:59:04 | INFO | ============================================================
+2026-11-27 22:59:04 | INFO | TRAINING COMPLETED
+2026-11-27 22:59:04 | INFO | Best Validation Loss: 0.5086
+2026-11-27 22:59:04 | INFO | ============================================================
