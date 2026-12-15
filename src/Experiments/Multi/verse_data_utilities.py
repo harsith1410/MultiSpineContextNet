@@ -312,7 +312,7 @@ def find_verse_cases(root, verb=False):
         )
         ctd = _first_existing(
             [stem + "_seg-subreg_ctd.json", stem + "_ctd.json"]
-            + sorted(_glob.glob(stem + "*ctd.json"))
+            + sorted(_glob.glob(stem + "*_ctd.json"))
         )
         cases.append({"name": os.path.basename(stem), "ct": ct, "msk": msk, "ctd": ctd})
 
@@ -326,7 +326,7 @@ def find_verse_cases(root, verb=False):
                 "name": os.path.basename(stem),
                 "ct": ct,
                 "msk": _first_existing([stem + "_seg.nii.gz"]),
-                "ctd": _first_existing(sorted(_glob.glob(stem + "*ctd.json"))),
+                "ctd": _first_existing([stem + "_ctd.json"]),
             })
 
     if verb:
