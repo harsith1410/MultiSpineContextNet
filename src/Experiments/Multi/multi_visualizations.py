@@ -206,7 +206,7 @@ def predict_full_volume(model, volume, flip_axis=None, num_classes=NUM_CLASSES):
                 wsum[sl] += g_acc
 
     assert wsum.min() > 0, "Uncovered voxels in sliding-window inference"
-    return (prob_sum.float() / wsum.float())[:, :, :D0, :H0, :W0]
+    return prob_sum[:, :, :D0, :H0, :W0]
 
 
 def lr_axis(axcodes):
