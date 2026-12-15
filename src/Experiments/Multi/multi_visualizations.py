@@ -57,6 +57,13 @@ SAVE_PLOTS = True
 ACCUM_DEVICE = os.environ.get("ACCUM_DEVICE", "cpu")
 ACCUM_DTYPE = torch.float16
 
+# Above this many GB the accumulator is backed by a file on disk instead of
+# RAM. verse573_CT-iso is 500 x 500 x 1731, which needs 25 GB for the
+# accumulator alone and will not fit in a 32 GB box alongside everything else.
+# Point ACCUM_MMAP_DIR at fast local storage (the instance-store NVMe).
+ACCUM_MMAP_GB = float(os.environ.get("ACCUM_MMAP_GB", "12"))
+ACCUM_MMAP_DIR = os.environ.get("ACCUM_MMAP_DIR", "")
+
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 if torch.backends.mps.is_available():
     DEVICE = "mps"
@@ -88,7 +95,13 @@ except ImportError:
 
 
 def normalize_intensity(vol):
-    return (np.clip(vol, MIN_HU, MAX_HU) - MIN_HU) / (MAX_HU - MIN_HU)
+    """In place, float32. The obvious expression allocates three full-volume
+    temporaries, which on a 500 x 500 x 1731 scan is 5 GB of churn."""
+    v = np.array(vol, dtype=np.float32, copy=True)
+    np.clip(v, MIN_HU, MAX_HU, out=v)
+    v -= MIN_HU
+    v /= (MAX_HU - MIN_HU)
+    return v
 
 
 # ---------------- Checkpoint ----------------
@@ -176,8 +189,21 @@ def predict_full_volume(model, volume, flip_axis=None, num_classes=NUM_CLASSES):
     _, _, D, H, W = volume.shape
 
     acc_dev = torch.device(ACCUM_DEVICE)
-    prob_sum = torch.zeros((1, num_classes, D, H, W), device=acc_dev, dtype=ACCUM_DTYPE)
-    wsum = torch.zeros((1, 1, D, H, W), device=acc_dev, dtype=ACCUM_DTYPE)
+    need_gb = (num_classes + 1) * D * H * W * 2 / 1e9
+
+    if ACCUM_MMAP_DIR and acc_dev.type == "cpu" and need_gb > ACCUM_MMAP_GB:
+        os.makedirs(ACCUM_MMAP_DIR, exist_ok=True)
+        print(f"    accumulator {need_gb:.1f} GB > {ACCUM_MMAP_GB} GB, "
+              f"backing it with a file in {ACCUM_MMAP_DIR}")
+        _mm_p = np.memmap(os.path.join(ACCUM_MMAP_DIR, "_acc_prob.dat"),
+                          dtype=np.float16, mode="w+", shape=(1, num_classes, D, H, W))
+        _mm_w = np.memmap(os.path.join(ACCUM_MMAP_DIR, "_acc_wsum.dat"),
+                          dtype=np.float16, mode="w+", shape=(1, 1, D, H, W))
+        prob_sum = torch.from_numpy(_mm_p)
+        wsum = torch.from_numpy(_mm_w)
+    else:
+        prob_sum = torch.zeros((1, num_classes, D, H, W), device=acc_dev, dtype=ACCUM_DTYPE)
+        wsum = torch.zeros((1, 1, D, H, W), device=acc_dev, dtype=ACCUM_DTYPE)
 
     g_dev = _gaussian_weight(WINDOW_SIZE, device=volume.device)
     g_acc = g_dev.to(acc_dev, ACCUM_DTYPE)
@@ -206,7 +232,7 @@ def predict_full_volume(model, volume, flip_axis=None, num_classes=NUM_CLASSES):
                 wsum[sl] += g_acc
 
     assert wsum.min() > 0, "Uncovered voxels in sliding-window inference"
-    return prob_sum[:, :, :D0, :H0, :W0]
+    return (prob_sum.float() / wsum.float())[:, :, :D0, :H0, :W0]
 
 
 def lr_axis(axcodes):
@@ -289,15 +315,26 @@ def main():
             if img_1mm.shape != msk_1mm.shape:
                 msk_1mm = dutils.resample_mask_to(msk_nib, img_1mm)
 
+            # resample_from_to returns float64. Halve it before anything else
+            # is allocated, since this array stays alive through the whole
+            # sliding-window loop.
+            img_1mm = nib.Nifti1Image(
+                np.asanyarray(img_1mm.dataobj, dtype=np.float32), img_1mm.affine)
+
             axcodes = nio.aff2axcodes(img_1mm.affine)
-            gt_arr = np.rint(msk_1mm.get_fdata()).astype(np.int32)
+
+            # resample_mask_nib already returns int16, so read dataobj directly.
+            # get_fdata() would build and cache a float64 copy, 8 bytes a voxel
+            # for a label map holding values 0 to 28.
+            gt_arr = np.asanyarray(msk_1mm.dataobj).astype(np.int32)
 
             # --- predict on that same grid ---
-            vol = normalize_intensity(img_1mm.get_fdata(dtype=np.float32))
-            x = torch.from_numpy(np.ascontiguousarray(vol))[None, None].float().to(DEVICE)
-            probs = predict_full_volume(model, x, flip_axis=lr_axis(axcodes))
-            pred_arr = probs.argmax(dim=1)[0].numpy().astype(np.int32)
-            del probs, x
+            vol = normalize_intensity(np.asanyarray(img_1mm.dataobj))
+            x = torch.from_numpy(vol)[None, None].to(DEVICE)
+            del vol
+            scores = predict_full_volume(model, x, flip_axis=lr_axis(axcodes))
+            pred_arr = scores.argmax(dim=1)[0].numpy().astype(np.int32)
+            del scores, x
 
             pred_1mm = nib.Nifti1Image(pred_arr.astype(np.uint8), img_1mm.affine)
 
