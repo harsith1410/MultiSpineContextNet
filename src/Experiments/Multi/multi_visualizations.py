@@ -1,65 +1,142 @@
+"""Test-set inference scored with the official VerSe metrics.
+
+Follows github.com/anjany/verse. Two things the official evaluate.ipynb makes
+clear and most reimplementations get wrong:
+
+  1. Scoring happens at 1 mm isotropic, NOT on the scan's native grid, because
+     the annotations were made at 1 mm. So the prediction is made directly on
+     the official 1 mm grid and never resampled back to native. That removes
+     the round-trip entirely.
+  2. The official compute_dice is a plain binary Dice, and the walkthrough
+     calls it on the two whole label maps. That is a foreground Dice over the
+     entire spine, which says nothing about labelling. Most papers quote the
+     per-vertebra average instead. Both are reported here, clearly separated.
+
+VerSe'20 ranked on identification rate and Dice only. Hausdorff distance and
+localisation distance were VerSe'19 metrics and the official repo ships no
+script for them, because they are undefined for a vertebra the model missed.
+They are available here but off by default.
+"""
+
 import os
 import glob
 import csv
+import json
 import numpy as np
 import torch
 import torch.nn.functional as F
 import nibabel as nib
-import scipy.ndimage
+import nibabel.orientations as nio
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 
 from multi_model import SpineResUNet
+import verse_data_utilities as dutils
+import verse_metrics as eutils
 
 # ---------------- Config ----------------
-VAL_DIR = "../data/raw/03_test"
-MODEL_PATH = "./models/best_model_multi.pth"
-OUT_DIR = "./test_preds_multi"
-WINDOW_SIZE = (128, 128, 64)  # same as PATCH_SIZE in preprocessing
-STRIDE = (64, 64, 32)
+VAL_DIR = os.environ.get("VAL_DIR", "../../../data/raw/02_validation")
+RUN_NAME = os.environ.get("RUN_NAME", "depth4")
+MODEL_PATH = os.environ.get("MODEL_PATH", f"../../models/best_model_{RUN_NAME}.pth")
+OUT_DIR = os.environ.get("OUT_DIR", f"./test_preds_{RUN_NAME}")
+
+WINDOW_SIZE = (96, 96, 160)          # must match the training patch size
+STRIDE = tuple(s // 2 for s in WINDOW_SIZE)
 NUM_CLASSES = 29
+MAX_VERT_IDX = dutils.MAX_VERT_IDX   # 28, because T13 is label 28 in VerSe'20
+
+MIRROR_TTA = False                   # see the note in predict_full_volume
+WITH_HAUSDORFF = False               # not a VerSe'20 metric, and slow
+SAVE_PLOTS = True
+
+# The accumulator holds NUM_CLASSES floats per voxel of the whole 1 mm volume,
+# which is the memory bottleneck, not the network.
+ACCUM_DEVICE = os.environ.get("ACCUM_DEVICE", "cpu")
+ACCUM_DTYPE = torch.float16
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 if torch.backends.mps.is_available():
     DEVICE = "mps"
 
+# Image interpolation order for the 1 mm resample. The official prepare_data
+# notebook uses 3 for display; 1 matches what preprocess.py did for training,
+# so the model sees what it was trained on.
+IMG_ORDER = 1
 
-# ---------------- Preprocessing (identical to training) ----------------
-def load_nifti(path):
-    img = nib.load(path)
-    img = nib.as_closest_canonical(img)
-    return img.get_fdata(), img.header.get_zooms()
+# Reorient to canonical RAS before predicting, because preprocess.py trained on
+# nib.as_closest_canonical output. Leaving the scan in its native orientation
+# means axis 2 may not be the head-to-foot axis at all, so the network sees its
+# 96 x 96 x 160 patch laid out along the wrong anatomy and falls apart.
+# Dice and centroid distance do not care which frame they are computed in, as
+# long as the ground truth goes through exactly the same path, which it does.
+CANONICAL = True
 
+try:
+    from preprocess import MIN_HU, MAX_HU, PATCH_SIZE as TRAIN_PATCH
 
-def resample_volume(data, current_zooms, target_zooms=(1.0, 1.0, 1.0), order=1):
-    resize_factor = np.array(current_zooms) / np.array(target_zooms)
-    new_shape = np.round(data.shape * resize_factor)
-    real_resize_factor = new_shape / data.shape
-    return scipy.ndimage.zoom(data, real_resize_factor, order=order)
+    if tuple(TRAIN_PATCH) != tuple(WINDOW_SIZE):
+        print(f"!! WINDOW_SIZE {WINDOW_SIZE} != training patch {tuple(TRAIN_PATCH)}; "
+              f"using the training patch.")
+        WINDOW_SIZE = tuple(TRAIN_PATCH)
+        STRIDE = tuple(s // 2 for s in WINDOW_SIZE)
+except ImportError:
+    print("!! preprocess.py not importable; check MIN_HU/MAX_HU match training.")
+    MIN_HU, MAX_HU = -200, 1000
 
 
 def normalize_intensity(vol):
-    min_hu, max_hu = -1000, 2000
-    vol = np.clip(vol, min_hu, max_hu)
-    return (vol - min_hu) / (max_hu - min_hu)
+    return (np.clip(vol, MIN_HU, MAX_HU) - MIN_HU) / (MAX_HU - MIN_HU)
 
 
-# ---------------- Back to the original grid ----------------
-def to_native_grid_labels(labels_1mm, native_shape):
+# ---------------- Checkpoint ----------------
+def _unwrap(obj):
+    if isinstance(obj, dict) and "model" in obj and isinstance(obj["model"], dict):
+        return obj["model"], obj
+    return obj, {}
+
+
+def infer_architecture(sd):
+    """Read the architecture off the weights rather than trusting a constant.
+
+    Guessing is how a ca_max checkpoint ends up loaded into a ca model.
     """
-    Resample the 1 mm label map back to the original scan's voxel grid.
-    labels_1mm: (1, 1, D, H, W) tensor on CPU.
-    Uses nearest-neighbor interpolation to prevent inventing non-existent label classes.
-    """
-    labels = F.interpolate(
-        labels_1mm, size=tuple(native_shape), mode="nearest"
-    )
-    return labels.squeeze().numpy().astype(np.uint8)
+    w = sd["enc1.conv1.weight"]
+    base_filters, in_channels = int(w.shape[0]), int(w.shape[1])
+    out_channels = int(sd["final.weight"].shape[0])
+
+    attn = None
+    if "enc1.attn.conv1.weight" in sd:
+        a_in = int(sd["enc1.attn.conv1.weight"].shape[1])
+        attn = "ca" if a_in == base_filters else "ca_max"
+    elif "enc1.attn.fc.0.weight" in sd:
+        attn = "se"
+
+    return dict(in_channels=in_channels, out_channels=out_channels,
+                base_filters=base_filters, attn=attn)
 
 
-# ---------------- Sliding-window inference ----------------
+def build_model(path):
+    raw = torch.load(path, map_location="cpu", weights_only=False)
+    sd, meta = _unwrap(raw)
+    arch = infer_architecture(sd)
+
+    print(f"--> Checkpoint {os.path.basename(path)}")
+    if meta.get("epoch") is not None:
+        print(f"    epoch {meta['epoch'] + 1}, best val loss "
+              f"{meta.get('best_val_loss', float('nan')):.4f}")
+    print(f"    architecture read from weights: {arch}")
+
+    model = SpineResUNet(**arch).to(DEVICE)
+    model.load_state_dict(sd)
+    model.eval()
+    return model, arch
+
+
+# ---------------- Sliding window ----------------
 def _window_starts(dim, win, stride):
-    """Start indices covering [0, dim) fully; last window anchored at dim - win."""
     if dim <= win:
         return [0]
     starts = list(range(0, dim - win + 1, stride))
@@ -68,199 +145,287 @@ def _window_starts(dim, win, stride):
     return starts
 
 
-@torch.no_grad()
-def predict_full_volume(model, volume, window_size=WINDOW_SIZE, stride=STRIDE, num_classes=NUM_CLASSES):
-    """volume: (1, 1, D, H, W) tensor. Returns probability tensor of the same shape."""
-    _, _, D0, H0, W0 = volume.shape
+def _gaussian_weight(shape, sigma_scale=0.125, device="cpu", dtype=torch.float32):
+    """Centre-weighted window map.
 
-    pad_d = max(0, window_size[0] - D0)
-    pad_h = max(0, window_size[1] - H0)
-    pad_w = max(0, window_size[2] - W0)
-    if pad_d or pad_h or pad_w:
-        volume = F.pad(volume, (0, pad_w, 0, pad_h, 0, pad_d))
+    A uniform count map weights a voxel predicted at the very edge of a window,
+    where the network saw almost no context on one side, as heavily as one
+    predicted dead centre. That is what produces seams at stride boundaries.
+    """
+    g = torch.ones(1, 1, *shape, device=device, dtype=dtype)
+    for ax, n in enumerate(shape):
+        sigma = max(n * sigma_scale, 1e-6)
+        x = torch.arange(n, device=device, dtype=dtype) - (n - 1) / 2.0
+        k = torch.exp(-0.5 * (x / sigma) ** 2)
+        g = g * k.view([1, 1] + [n if i == ax else 1 for i in range(3)])
+    return (g / g.max()).clamp_min(0.1)
+
+
+@torch.no_grad()
+def predict_full_volume(model, volume, flip_axis=None, num_classes=NUM_CLASSES):
+    """volume: (1, 1, D, H, W) on the official 1 mm grid.
+
+    flip_axis is the array axis that runs left to right, for mirror TTA. It
+    depends on the scan's orientation, so it is passed in rather than assumed.
+    Flipping the head-to-foot axis instead would turn C1 into L5.
+    """
+    _, _, D0, H0, W0 = volume.shape
+    pad = [max(0, WINDOW_SIZE[i] - (D0, H0, W0)[i]) for i in range(3)]
+    if any(pad):
+        volume = F.pad(volume, (0, pad[2], 0, pad[1], 0, pad[0]))
     _, _, D, H, W = volume.shape
 
-    # Multi-class output sum tensor
-    prob_sum = torch.zeros((1, num_classes, D, H, W), device=volume.device)
-    count_map = torch.zeros((1, 1, D, H, W), device=volume.device)
+    acc_dev = torch.device(ACCUM_DEVICE)
+    prob_sum = torch.zeros((1, num_classes, D, H, W), device=acc_dev, dtype=ACCUM_DTYPE)
+    wsum = torch.zeros((1, 1, D, H, W), device=acc_dev, dtype=ACCUM_DTYPE)
 
-    for d in _window_starts(D, window_size[0], stride[0]):
-        for h in _window_starts(H, window_size[1], stride[1]):
-            for w in _window_starts(W, window_size[2], stride[2]):
-                sl_vol = (
-                    slice(None), slice(None),
-                    slice(d, d + window_size[0]),
-                    slice(h, h + window_size[1]),
-                    slice(w, w + window_size[2]),
-                )
-                sl_prob = (
-                    slice(None), slice(None),
-                    slice(d, d + window_size[0]),
-                    slice(h, h + window_size[1]),
-                    slice(w, w + window_size[2]),
-                )
-                # Apply softmax before adding to properly average overlapping windows
-                logits = model(volume[sl_vol])
-                probs = F.softmax(logits, dim=1)
+    g_dev = _gaussian_weight(WINDOW_SIZE, device=volume.device)
+    g_acc = g_dev.to(acc_dev, ACCUM_DTYPE)
 
-                prob_sum[sl_prob] += probs
-                count_map[sl_prob] += 1
+    starts = [_window_starts(n, WINDOW_SIZE[i], STRIDE[i])
+              for i, n in enumerate((D, H, W))]
 
-    assert count_map.min() > 0, "Uncovered voxels in sliding-window inference"
-    return (prob_sum / count_map)[:, :, :D0, :H0, :W0]
+    for d in starts[0]:
+        for h in starts[1]:
+            for w in starts[2]:
+                sl = (slice(None), slice(None),
+                      slice(d, d + WINDOW_SIZE[0]),
+                      slice(h, h + WINDOW_SIZE[1]),
+                      slice(w, w + WINDOW_SIZE[2]))
+                patch = volume[sl]
 
+                with torch.amp.autocast("cuda", enabled=(DEVICE == "cuda")):
+                    probs = F.softmax(model(patch).float(), dim=1)
+                    if MIRROR_TTA and flip_axis is not None:
+                        ax = flip_axis + 2          # array axis -> tensor dim
+                        flipped = model(torch.flip(patch, dims=[ax]))
+                        probs = 0.5 * (probs + torch.flip(
+                            F.softmax(flipped.float(), dim=1), dims=[ax]))
 
-# ---------------- Metrics ----------------
-def compute_metrics(pred, target, num_classes=NUM_CLASSES):
-    """
-    Returns:
-    - fg_dice: Binary Dice for spine foreground (ignores exact class numbering)
-    - vert_dice: Average Per-Class Dice (ignores background and absent classes)
-    """
-    pred = pred.astype(np.int32)
-    target = target.astype(np.int32)
+                prob_sum[sl] += (probs * g_dev).to(acc_dev, ACCUM_DTYPE)
+                wsum[sl] += g_acc
 
-    # 1. Foreground Dice (Finding the spine)
-    pred_fg = (pred > 0).astype(np.float64)
-    tgt_fg = (target > 0).astype(np.float64)
-    inter_fg = (pred_fg * tgt_fg).sum()
-    fg_dice = (2.0 * inter_fg) / (pred_fg.sum() + tgt_fg.sum() + 1e-5)
-
-    # 2. Vertebra Dice (Naming/Counting)
-    class_dices = []
-    for c in range(1, num_classes):
-        tgt_c = (target == c)
-        if tgt_c.sum() == 0:
-            continue  # Only evaluate classes actually present in the GT volume
-
-        pred_c = (pred == c)
-        inter_c = (pred_c * tgt_c).sum()
-        dice_c = (2.0 * inter_c) / (pred_c.sum() + tgt_c.sum() + 1e-5)
-        class_dices.append(dice_c)
-
-    vert_dice = np.mean(class_dices) if class_dices else 0.0
-
-    return fg_dice, vert_dice
+    assert wsum.min() > 0, "Uncovered voxels in sliding-window inference"
+    return (prob_sum.float() / wsum.float())[:, :, :D0, :H0, :W0]
 
 
-# ---------------- Visualization ----------------
-def save_comparison(ct, gt, pred, slice_idx, title, path, zooms, num_classes=NUM_CLASSES):
-    fig, axes = plt.subplots(1, 2, figsize=(16, 10))
-    fig.patch.set_facecolor("black")
-    ct_s = np.rot90(ct[slice_idx])
-    gt_s = np.rot90(gt[slice_idx])
-    pr_s = np.rot90(pred[slice_idx])
+def lr_axis(axcodes):
+    """Index of the array axis running left-right, or None."""
+    for i, c in enumerate(axcodes):
+        if c in ("L", "R"):
+            return i
+    return None
 
-    aspect = zooms[2] / zooms[1]
 
-    axes[0].imshow(ct_s, cmap="gray", aspect=aspect)
-    axes[0].imshow(np.ma.masked_where(gt_s == 0, gt_s), cmap="nipy_spectral", vmin=0, vmax=num_classes - 1, alpha=0.6,
-                   aspect=aspect)
-    axes[0].set_title(f"Ground Truth - {title} (Slice {slice_idx})", color="white")
+# ---------------- Visualisation ----------------
+def save_comparison(img_1mm, gt_1mm, pred_1mm, path, title):
+    """Sagittal overlay in the official IPL view, GT above prediction."""
+    ii = dutils.reorient_to(img_1mm, axcodes_to=("I", "P", "L"))
+    gg = dutils.reorient_to(gt_1mm, axcodes_to=("I", "P", "L"))
+    pp = dutils.reorient_to(pred_1mm, axcodes_to=("I", "P", "L"))
 
-    axes[1].imshow(ct_s, cmap="gray", aspect=aspect)
-    axes[1].imshow(np.ma.masked_where(pr_s == 0, pr_s), cmap="nipy_spectral", vmin=0, vmax=num_classes - 1, alpha=0.6,
-                   aspect=aspect)
-    axes[1].set_title(f"Prediction - {title} (Slice {slice_idx})", color="white")
+    im = ii.get_fdata()
+    gtv, prv = gg.get_fdata(), pp.get_fdata()
 
-    for ax in axes:
-        ax.axis("off")
+    counts = (gtv > 0).sum(axis=(0, 1))
+    k = int(counts.argmax()) if counts.max() > 0 else im.shape[2] // 2
 
-    plt.tight_layout()
-    plt.savefig(path, facecolor=fig.get_facecolor(), bbox_inches="tight")
+    im_s = im[:, :, k]
+    gt_s = np.where(gtv[:, :, k] == 0, np.nan, gtv[:, :, k])
+    pr_s = np.where(prv[:, :, k] == 0, np.nan, prv[:, :, k])
+
+    ctd_gt = dutils.calc_centroids(gg)
+    ctd_pr = dutils.calc_centroids(pp)
+
+    fig, axs = dutils.create_figure(96, im_s, im_s)
+    for ax, overlay, ctd, name in ((axs[0], gt_s, ctd_gt, "Ground truth"),
+                                   (axs[1], pr_s, ctd_pr, "Prediction")):
+        ax.imshow(im_s, cmap=plt.cm.gray, norm=dutils.wdw_sbone)
+        ax.imshow(overlay, cmap=dutils.cm_itk, alpha=0.3, vmin=1, vmax=64)
+        dutils.plot_sag_centroids(ax, ctd, (1, 1, 1))
+        ax.set_title(f"{name} - {title}", color="black", fontsize=8)
+
+    plt.savefig(path, bbox_inches="tight", dpi=150)
     plt.close(fig)
 
 
 # ---------------- Main ----------------
 def main():
     print(f"--- Test inference on {DEVICE} ---")
+    print(f"window {WINDOW_SIZE} stride {STRIDE} | HU [{MIN_HU}, {MAX_HU}] "
+          f"| scoring at 1mm isotropic | mirror TTA {MIRROR_TTA}")
     os.makedirs(os.path.join(OUT_DIR, "masks"), exist_ok=True)
     os.makedirs(os.path.join(OUT_DIR, "plots"), exist_ok=True)
 
-    model = SpineResUNet(in_channels=1, out_channels=NUM_CLASSES).to(DEVICE)
-    model.load_state_dict(torch.load(MODEL_PATH, map_location=DEVICE))
-    model.eval()
+    model, arch = build_model(MODEL_PATH)
 
-    all_files = sorted(glob.glob(os.path.join(VAL_DIR, "**/*.nii.gz"), recursive=True))
-    ct_files = [f for f in all_files if not f.endswith("_seg.nii.gz")]
-    print(f"Found {len(ct_files)} test CT volumes in {VAL_DIR}")
+    cases = dutils.find_verse_cases(VAL_DIR, verb=True)
+    cases = [c for c in cases if c["msk"]]
+    print(f"Found {len(cases)} test CT volumes with masks in {VAL_DIR}\n")
 
-    results = []
-    for ct_path in tqdm(ct_files, desc="Volumes"):
-        name = os.path.basename(ct_path).split(".")[0]
-        mask_path = ct_path.replace(".nii.gz", "_seg.nii.gz")
-        if not os.path.exists(mask_path):
-            print(f"Skipping {name}: mask not found.")
-            continue
+    results, per_label_rows = [], []
+    used_json_ctd = 0
+
+    for case in tqdm(cases, desc="Volumes"):
+        name, ct_path, mask_path = case["name"], case["ct"], case["msk"]
 
         try:
-            # 1. Load the scan and the ground truth exactly as they are on disk.
-            vol_native, vol_zooms = load_nifti(ct_path)
-            gt, _ = load_nifti(mask_path)
+            img_nib = nib.load(ct_path)
+            msk_nib = nib.load(mask_path)
 
-            # Ground truth is NOT binarized - keep specific vertebra classes.
-            if gt.shape != vol_native.shape:
-                raise ValueError(f"CT shape {vol_native.shape} and mask shape {gt.shape} differ on disk")
+            # Match the training orientation. Both image and mask go through
+            # the identical transform, so the scores are unaffected, but the
+            # network now sees the axis order it was trained on.
+            if CANONICAL:
+                img_nib = nib.as_closest_canonical(img_nib)
+                msk_nib = nib.as_closest_canonical(msk_nib)
 
-            # 2. Resample image to 1mm
-            vol_1mm = normalize_intensity(resample_volume(vol_native, vol_zooms, order=1))
-            x = torch.tensor(vol_1mm, dtype=torch.float32)[None, None].to(DEVICE)
+            # --- official 1 mm grid ---
+            img_1mm = dutils.resample_nib(img_nib, (1, 1, 1), order=IMG_ORDER)
+            if img_nib.shape == msk_nib.shape:
+                msk_1mm = dutils.resample_mask_nib(msk_nib, (1, 1, 1))
+            else:
+                msk_1mm = dutils.resample_mask_to(msk_nib, img_1mm)
+            if img_1mm.shape != msk_1mm.shape:
+                msk_1mm = dutils.resample_mask_to(msk_nib, img_1mm)
 
-            # 3. Predict full volume -> Shape: (1, 29, D, H, W)
-            probs_1mm = predict_full_volume(model, x).cpu()
+            axcodes = nio.aff2axcodes(img_1mm.affine)
+            gt_arr = np.rint(msk_1mm.get_fdata()).astype(np.int32)
 
-            # 4. Argmax to get winning class at 1mm -> Shape: (1, 1, D, H, W)
-            labels_1mm = probs_1mm.argmax(dim=1, keepdim=True).float()
+            # --- predict on that same grid ---
+            vol = normalize_intensity(img_1mm.get_fdata(dtype=np.float32))
+            x = torch.from_numpy(np.ascontiguousarray(vol))[None, None].float().to(DEVICE)
+            probs = predict_full_volume(model, x, flip_axis=lr_axis(axcodes))
+            pred_arr = probs.argmax(dim=1)[0].numpy().astype(np.int32)
+            del probs, x
 
-            # 5. Move the single-channel label map back to the original grid (nearest neighbor)
-            pred = to_native_grid_labels(labels_1mm, gt.shape)
+            pred_1mm = nib.Nifti1Image(pred_arr.astype(np.uint8), img_1mm.affine)
 
-            # 6. Score against the untouched ground truth
-            fg_dice, vert_dice = compute_metrics(pred, gt)
-            results.append((name, gt.shape, fg_dice, vert_dice))
-            tqdm.write(f"{name}: shape={gt.shape} FG_Dice={fg_dice:.4f} Vert_Dice={vert_dice:.4f}")
+            # --- centroids, both at 1 mm in the same orientation ---
+            gt_ctd = None
+            if case["ctd"]:
+                c = dutils.load_centroids(case["ctd"])
+                if len(c) > 1:
+                    c = dutils.rescale_centroids(c, img_nib, (1, 1, 1))
+                    gt_ctd = dutils.reorient_centroids_to(c, msk_1mm)
+                    used_json_ctd += 1
+            if gt_ctd is None:
+                gt_ctd = dutils.calc_centroids(msk_1mm)
 
-            np.savez_compressed(
-                os.path.join(OUT_DIR, "masks", f"{name}_pred.npz"), pred=pred
+            pred_ctd = dutils.calc_centroids(pred_1mm)
+
+            gt_ctd_arr = dutils.prepare_ctd_array(gt_ctd, MAX_VERT_IDX)
+            pred_ctd_arr = dutils.prepare_ctd_array(pred_ctd, MAX_VERT_IDX)
+
+            # --- score ---
+            m = eutils.evaluate_volume(
+                pred_arr, gt_arr, gt_ctd_arr, pred_ctd_arr,
+                spacing=(1.0, 1.0, 1.0), with_hausdorff=WITH_HAUSDORFF,
+                max_vert_idx=MAX_VERT_IDX,
+            )
+            m["volume"] = name
+            m["shape"] = tuple(gt_arr.shape)
+            results.append(m)
+
+            for c, v in m["per_label"].items():
+                per_label_rows.append([name, c, dutils.v_dict.get(c, str(c)),
+                                       f"{v['dice']:.4f}", f"{v['hd']:.3f}",
+                                       v["hit"], f"{v['dist']:.3f}"])
+
+            tqdm.write(
+                f"{name}: id.rate={m['id_rate']:.3f} "
+                f"Dice(per-vert)={m['dice_per_vert']:.4f} "
+                f"Dice(whole)={m['dice_whole']:.4f} "
+                f"({m['n_hits']}/{m['n_gt']} vert, shape {m['shape']})"
             )
 
-            # Visualisation
-            mid = gt.shape[0] // 2
-            save_comparison(
-                normalize_intensity(vol_native), gt, pred, mid, name,
-                os.path.join(OUT_DIR, "plots", f"{name}_sagittal.png"),
-                vol_zooms,
-            )
+            nib.save(pred_1mm, os.path.join(OUT_DIR, "masks", f"{name}_pred_1mm.nii.gz"))
+            if SAVE_PLOTS:
+                save_comparison(img_1mm, msk_1mm, pred_1mm,
+                                os.path.join(OUT_DIR, "plots", f"{name}_sagittal.png"),
+                                name)
 
-            del x, probs_1mm, labels_1mm, pred
             if DEVICE == "cuda":
                 torch.cuda.empty_cache()
 
         except Exception as e:
-            print(f"Error processing {name}: {e}")
+            tqdm.write(f"Error processing {name}: {type(e).__name__}: {e}")
 
     if not results:
         print("No volumes processed.")
         return
 
-    csv_path = os.path.join(OUT_DIR, "test_metrics.csv")
+    # ---------------- Reports ----------------
+    csv_path = os.path.join(OUT_DIR, "verse_metrics.csv")
     with open(csv_path, "w", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(["volume", "shape", "fg_dice", "vert_dice"])
-        for name, shape, fg, vd in results:
-            writer.writerow([name, "x".join(map(str, shape)), f"{fg:.4f}", f"{vd:.4f}"])
+        wr = csv.writer(f)
+        wr.writerow(["volume", "shape_1mm", "n_gt", "n_hits", "id_rate",
+                     "dice_per_vert", "dice_whole", "d_mean_mm", "hd_mm",
+                     "n_spurious"])
+        for r in results:
+            wr.writerow([r["volume"], "x".join(map(str, r["shape"])), r["n_gt"],
+                         r["n_hits"], f"{r['id_rate']:.4f}",
+                         f"{r['dice_per_vert']:.4f}", f"{r['dice_whole']:.4f}",
+                         f"{r['d_mean']:.3f}", f"{r['hd']:.3f}", r["n_spurious"]])
 
-    fg_arr = np.array([r[2] for r in results])
-    vert_arr = np.array([r[3] for r in results])
+    lbl_path = os.path.join(OUT_DIR, "verse_metrics_per_label.csv")
+    with open(lbl_path, "w", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["volume", "label", "name", "dice", "hd_mm", "hit", "dist_mm"])
+        wr.writerows(per_label_rows)
 
-    print("\n--- Multi-class Test Summary (scored on original masks) ---")
-    print(f"Volumes processed    : {len(results)}")
-    print(f"Mean Foreground Dice : {fg_arr.mean():.4f} (+/- {fg_arr.std():.4f})")
-    print(f"Mean Vertebra Dice   : {vert_arr.mean():.4f} (+/- {vert_arr.std():.4f})")
+    def agg(key):
+        v = np.array([r[key] for r in results], float)
+        v = v[~np.isnan(v)]
+        return (v.mean(), v.std()) if v.size else (float("nan"), float("nan"))
 
-    worst = min(results, key=lambda r: r[3])
-    print(f"Worst volume (Naming): {worst[0]} (Vert Dice: {worst[3]:.4f})")
-    print(f"Metrics saved to     : {csv_path}")
+    print("\n" + "=" * 64)
+    print(f"VerSe test summary  |  {len(results)} volumes  |  run '{RUN_NAME}'")
+    print("=" * 64)
+    print("VerSe'20 ranking metrics (scored at 1 mm isotropic)")
+    print(f"  Identification rate  : {agg('id_rate')[0] * 100:6.2f} %  "
+          f"(+/- {agg('id_rate')[1] * 100:.2f})")
+    print(f"  Dice, per vertebra   : {agg('dice_per_vert')[0] * 100:6.2f} %  "
+          f"(+/- {agg('dice_per_vert')[1] * 100:.2f})   <- quote this one")
+    print(f"  Dice, whole mask     : {agg('dice_whole')[0] * 100:6.2f} %  "
+          f"(+/- {agg('dice_whole')[1] * 100:.2f})   <- official notebook's call")
+    print("Not VerSe'20 metrics (no official script exists for these)")
+    print(f"  Localisation d_mean  : {agg('d_mean')[0]:6.2f} mm")
+    if WITH_HAUSDORFF:
+        print(f"  Hausdorff distance   : {agg('hd')[0]:6.2f} mm")
+    print("Bookkeeping")
+    total_gt = sum(r["n_gt"] for r in results)
+    total_hit = sum(r["n_hits"] for r in results)
+    print(f"  Vertebrae identified : {total_hit}/{total_gt} across all scans")
+    print(f"  Spurious labels      : {sum(r['n_spurious'] for r in results)} total")
+    print(f"  GT centroid source   : {used_json_ctd} from VerSe json, "
+          f"{len(results) - used_json_ctd} from mask centres of mass")
+
+    gap = agg("dice_whole")[0] - agg("dice_per_vert")[0]
+    print(f"\n  Naming gap (whole - per vertebra): {gap * 100:.2f} points")
+    print("  A large gap means the bone is found and then mislabelled, so the")
+    print("  next win is in identification, not in segmentation.")
+
+    worst = min(results, key=lambda r: r["dice_per_vert"])
+    print(f"\n  Worst volume: {worst['volume']} "
+          f"(Dice {worst['dice_per_vert']:.4f}, id.rate {worst['id_rate']:.3f})")
+    print(f"  Per-volume : {csv_path}")
+    print(f"  Per-label  : {lbl_path}")
+
+    with open(os.path.join(OUT_DIR, "summary.json"), "w") as f:
+        json.dump({
+            "run": RUN_NAME, "model": MODEL_PATH, "architecture": arch,
+            "n_volumes": len(results),
+            "scored_at": "1mm isotropic (official VerSe protocol)",
+            "id_rate": agg("id_rate")[0],
+            "dice_per_vert": agg("dice_per_vert")[0],
+            "dice_whole": agg("dice_whole")[0],
+            "d_mean_mm": agg("d_mean")[0],
+            "hd_mm": agg("hd")[0] if WITH_HAUSDORFF else None,
+            "window": list(WINDOW_SIZE), "stride": list(STRIDE),
+            "mirror_tta": MIRROR_TTA, "hu_window": [MIN_HU, MAX_HU],
+            "img_resample_order": IMG_ORDER,
+        }, f, indent=2)
 
 
 if __name__ == "__main__":
