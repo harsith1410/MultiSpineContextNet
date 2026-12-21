@@ -1,16 +1,17 @@
 import torch
-import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
 from multi_dataset import SpineDataset, PATCH_SHAPE
-from multi_model import SpineResUNet
+from multi_model import SpineStage1
 import os
 import re
 import random
 import shutil
 import subprocess
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from losses import CEDiceLoss, NUM_CLASSES, foreground_dice, hard_dice_stats
+from losses import Stage1Loss, NUM_CLASSES, foreground_dice, centroid_stats
 import numpy as np
 from tqdm import tqdm
 
@@ -19,40 +20,32 @@ BATCH_SIZE = 4          # micro-batch actually sent to the GPU
 ACCUM_STEPS = 1         # raise to 2 and drop BATCH_SIZE to 2 if you hit OOM
 LR = 0.001
 EPOCHS = 100
-BASE_FILTERS = 24       # 16 -> 5.9M params, 20 -> 9.2M, 24 -> 13.3M
-USE_AMP = True          # mixed precision, roughly halves activation memory
+BASE_FILTERS = 16       # 16 -> 5.90M params, 20 -> 9.22M, 24 -> 13.27M
+USE_AMP = True
+
+# Weight on the centroid heatmap term. Watch the two components in the progress
+# bar: if ctr sits an order of magnitude below ce+dice after a few epochs, raise
+# this rather than raising alpha inside centroid_loss.
+LAMBDA_CTR = 1.0
 
 # ---------------- checkpointing ----------------
-# RUN_NAME keys both the local folder and the S3 prefix. Change it per
-# experiment so runs never overwrite each other.
-RUN_NAME = os.environ.get("RUN_NAME", "depth4")
-
-# Local scratch. On the EC2 instance this sits on the ephemeral NVMe and is
-# wiped when the instance stops, which is exactly why S3 is the durable copy.
+RUN_NAME = os.environ.get("RUN_NAME", "stage1_binary")
 CKPT_LOCAL = os.environ.get("CKPT_LOCAL", f"checkpoints/{RUN_NAME}")
-
-# Durable copy. Set to "" to disable S3 entirely and run purely local.
 CKPT_S3 = os.environ.get(
-    "CKPT_S3", f"s3://harsith-verse20/checkpoints/{RUN_NAME}"
-).rstrip("/")
-
-KEEP_LAST = 2           # how many per-epoch checkpoints to retain
+    "CKPT_S3", f"s3://harsith-verse20/checkpoints/{RUN_NAME}").rstrip("/")
+KEEP_LAST = 2
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 if torch.backends.mps.is_available():
     DEVICE = "mps"
 
 AMP_ON = USE_AMP and DEVICE == "cuda"
-AMP_DTYPE = (
-    torch.bfloat16
-    if AMP_ON and torch.cuda.is_bf16_supported()
-    else torch.float16
-)
+AMP_DTYPE = (torch.bfloat16
+             if AMP_ON and torch.cuda.is_bf16_supported()
+             else torch.float16)
 
 
 # ---------------- S3 helpers ----------------
-# Uses whichever CLI is on PATH. s5cmd if present because it is much faster,
-# otherwise the AWS CLI, which ships with the Deep Learning AMI.
 _S5 = shutil.which("s5cmd")
 _AWS = shutil.which("aws")
 
@@ -62,7 +55,6 @@ def _s3_enabled():
 
 
 def _run(cmd):
-    """Run a command, return (ok, stdout). Never raises."""
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
         return p.returncode == 0, p.stdout
@@ -91,7 +83,6 @@ def s3_download(key, local_path):
 
 
 def s3_list_epochs():
-    """Return sorted epoch numbers present under the S3 prefix."""
     if not _s3_enabled():
         return []
     cmd = [_S5, "ls", f"{CKPT_S3}/"] if _S5 else [_AWS, "s3", "ls", f"{CKPT_S3}/"]
@@ -111,9 +102,7 @@ def s3_delete(key):
 
 # ---------------- checkpoint save / load ----------------
 def save_checkpoint(epoch, model, optimizer, scheduler, scaler, best_val_loss):
-    """Atomic local write, then push to S3, then prune old copies."""
     os.makedirs(CKPT_LOCAL, exist_ok=True)
-
     ckpt = {
         "epoch": epoch,
         "best_val_loss": best_val_loss,
@@ -128,6 +117,8 @@ def save_checkpoint(epoch, model, optimizer, scheduler, scaler, best_val_loss):
             "base_filters": BASE_FILTERS,
             "patch_shape": PATCH_SHAPE,
             "num_classes": NUM_CLASSES,
+            "lambda_ctr": LAMBDA_CTR,
+            "stage": 1,
         },
         "rng": {
             "torch": torch.get_rng_state(),
@@ -136,17 +127,11 @@ def save_checkpoint(epoch, model, optimizer, scheduler, scaler, best_val_loss):
             "python": random.getstate(),
         },
     }
-
     key = f"epoch_{epoch:03d}.pt"
     final = os.path.join(CKPT_LOCAL, key)
     tmp = final + ".tmp"
-
-    # Write to a temp name first. Writing straight to the final name means an
-    # interruption mid-write leaves a truncated file that is also the newest
-    # checkpoint, and the next resume would load garbage.
     torch.save(ckpt, tmp)
     os.replace(tmp, final)
-
     s3_upload(final, key)
     _prune(epoch)
 
@@ -155,24 +140,20 @@ def save_best(model, best_val_loss, epoch):
     os.makedirs("models", exist_ok=True)
     path = f"models/best_model_{RUN_NAME}.pth"
     tmp = path + ".tmp"
-    torch.save(
-        {
-            "model": model.state_dict(),
-            "epoch": epoch,
-            "best_val_loss": best_val_loss,
-            "base_filters": BASE_FILTERS,
-            "num_classes": NUM_CLASSES,
-        },
-        tmp,
-    )
+    torch.save({
+        "model": model.state_dict(),
+        "epoch": epoch,
+        "best_val_loss": best_val_loss,
+        "base_filters": BASE_FILTERS,
+        "num_classes": NUM_CLASSES,
+        "stage": 1,
+    }, tmp)
     os.replace(tmp, path)
     s3_upload(path, "best.pt")
 
 
 def _prune(current_epoch):
-    """Keep only the last KEEP_LAST per-epoch checkpoints, locally and on S3."""
     keep = {current_epoch - i for i in range(KEEP_LAST)}
-
     if os.path.isdir(CKPT_LOCAL):
         for name in os.listdir(CKPT_LOCAL):
             m = re.fullmatch(r"epoch_(\d+)\.pt", name)
@@ -181,28 +162,19 @@ def _prune(current_epoch):
                     os.remove(os.path.join(CKPT_LOCAL, name))
                 except OSError:
                     pass
-
     for e in s3_list_epochs():
         if e not in keep:
             s3_delete(f"epoch_{e:03d}.pt")
 
 
 def load_latest(model, optimizer, scheduler, scaler):
-    """Find the newest checkpoint, local or S3, and restore everything.
-
-    Returns (start_epoch, best_val_loss). No arguments, no flags: a fresh
-    instance running this script must resume by itself, otherwise unattended
-    and spot running does not work.
-    """
     local_epochs = []
     if os.path.isdir(CKPT_LOCAL):
         local_epochs = sorted(
             int(m.group(1))
-            for m in (
-                re.fullmatch(r"epoch_(\d+)\.pt", n) for n in os.listdir(CKPT_LOCAL)
-            )
-            if m
-        )
+            for m in (re.fullmatch(r"epoch_(\d+)\.pt", n)
+                      for n in os.listdir(CKPT_LOCAL))
+            if m)
     remote_epochs = s3_list_epochs()
 
     if not local_epochs and not remote_epochs:
@@ -220,9 +192,15 @@ def load_latest(model, optimizer, scheduler, scaler):
             print("  !! download failed, starting from scratch")
             return 0, float("inf")
 
-    # weights_only=False is required because the checkpoint holds RNG states
-    # and a config dict, not just tensors. Safe here since we wrote it.
     ckpt = torch.load(path, map_location=DEVICE, weights_only=False)
+
+    # Guard against resuming a 29-class run into the 2-class model.
+    cfg = ckpt.get("config", {})
+    if cfg.get("num_classes", NUM_CLASSES) != NUM_CLASSES:
+        raise RuntimeError(
+            f"Checkpoint {key} was written with num_classes="
+            f"{cfg.get('num_classes')} but this is a {NUM_CLASSES}-class stage-1 "
+            f"run. Change RUN_NAME so the old run is not resumed into this one.")
 
     model.load_state_dict(ckpt["model"])
     optimizer.load_state_dict(ckpt["optimizer"])
@@ -249,50 +227,44 @@ def load_latest(model, optimizer, scheduler, scaler):
     return start_epoch, best
 
 
-def save_visualization(epoch, img_tensor, mask_tensor, pred_tensor, save_dir):
+def save_visualization(epoch, img_t, mask_t, heat_t, seg_t, ctr_t, save_dir):
+    """Four panels: input, ground-truth mask, predicted mask, predicted heatmap.
 
-    # Sagittal slice: fix the left-right axis so the vertebrae appear stacked
-    # head to foot and the numbering is actually readable.
-    # Count labelled voxels, do not sum label values, otherwise the choice is
-    # biased toward slices containing high-numbered vertebrae.
+    Slice chosen by counting labelled voxels, not summing label values.
+    """
+    mid = (mask_t[0] > 0).sum(dim=(1, 2)).argmax().item()
 
-    mid = (mask_tensor[0] > 0).sum(dim=(1, 2)).argmax().item()
+    img = np.rot90(img_t[0, 0, mid].cpu().float().numpy())
+    gt = np.rot90(mask_t[0, mid].cpu().numpy())
+    pr = np.rot90(seg_t[0].argmax(dim=0)[mid].detach().cpu().numpy())
+    hm_gt = np.rot90(heat_t[0, mid].cpu().float().numpy())
+    hm_pr = np.rot90(torch.sigmoid(ctr_t[0, 0, mid]).detach().cpu().float().numpy())
 
-    img_slice = np.rot90(img_tensor[0, 0, mid].cpu().float().numpy())
-    mask_slice = np.rot90(mask_tensor[0, mid].cpu().numpy())
-    pred_slice = np.rot90(
-        pred_tensor[0].argmax(dim=0)[mid].detach().cpu().numpy()
-    )
+    fig, ax = plt.subplots(1, 4, figsize=(20, 5))
+    ax[0].imshow(img, cmap="gray")
+    ax[0].set_title(f"Input (epoch {epoch}, slice {mid})")
 
-    fig, ax = plt.subplots(1, 3, figsize=(15, 5))
-
-    ax[0].imshow(img_slice, cmap="gray")
-    ax[0].set_title(f"Input (Epoch {epoch}, slice {mid})")
-
-    for a, data, title in (
-        (ax[1], mask_slice, "Ground Truth"),
-        (ax[2], pred_slice, "Prediction"),
-    ):
-        a.imshow(img_slice, cmap="gray")
-        a.imshow(
-            np.ma.masked_where(data == 0, data),
-            cmap="nipy_spectral",
-            vmin=0,
-            vmax=NUM_CLASSES - 1,
-            alpha=0.6,
-        )
+    for a, data, title in ((ax[1], gt, "GT mask"), (ax[2], pr, "Pred mask")):
+        a.imshow(img, cmap="gray")
+        a.imshow(np.ma.masked_where(data == 0, data), cmap="autumn",
+                 vmin=0, vmax=1, alpha=0.6)
         a.set_title(title)
+
+    ax[3].imshow(img, cmap="gray")
+    ax[3].imshow(np.ma.masked_where(hm_pr < 0.05, hm_pr), cmap="jet",
+                 vmin=0, vmax=1, alpha=0.7)
+    ax[3].contour(hm_gt, levels=[0.5], colors="w", linewidths=0.8)
+    ax[3].set_title("Pred centroids (GT contour)")
 
     for a in ax:
         a.axis("off")
-
     plt.tight_layout()
     plt.savefig(os.path.join(save_dir, f"epoch_{epoch:03d}.png"))
     plt.close(fig)
 
 
 def train():
-    print(f"--- Starting Training on {DEVICE} ---")
+    print(f"--- Stage 1: binary segmentation + centroid heatmap, on {DEVICE} ---")
     print(f"Patch {PATCH_SHAPE} | batch {BATCH_SIZE} x accum {ACCUM_STEPS} "
           f"| AMP {'on (' + str(AMP_DTYPE).split('.')[-1] + ')' if AMP_ON else 'off'}")
     print(f"Run '{RUN_NAME}' | local ckpt {CKPT_LOCAL} | "
@@ -301,31 +273,32 @@ def train():
     train_ds = SpineDataset(split="train", transform=True)
     val_ds = SpineDataset(split="val", transform=False)
 
-    train_loader = DataLoader(
-        train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=2
-    )
-    val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=2)
+    train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True,
+                              num_workers=2)
+    val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False,
+                            num_workers=2)
 
     vis_loader = DataLoader(val_ds, batch_size=1, shuffle=False)
-    fixed_img, fixed_mask = next(iter(vis_loader))
+    fixed_img, fixed_mask, fixed_heat = next(iter(vis_loader))
     fixed_img = fixed_img.to(DEVICE)
     fixed_mask = fixed_mask.to(DEVICE)
+    fixed_heat = fixed_heat.to(DEVICE)
 
-    vis_dir = f"visualizations/multi_{RUN_NAME}"
+    vis_dir = f"visualizations/{RUN_NAME}"
     os.makedirs(vis_dir, exist_ok=True)
     print(f"--> Visualizations will be saved to: {vis_dir}/")
 
-    model = SpineResUNet(base_filters=BASE_FILTERS).to(DEVICE)
+    model = SpineStage1(base_filters=BASE_FILTERS).to(DEVICE)
     n_params = sum(p.numel() for p in model.parameters())
     print(f"--> Model parameters: {n_params:,}")
 
     optimizer = optim.Adam(model.parameters(), lr=LR)
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, "min", patience=5)
-    criterion = CEDiceLoss(num_classes=NUM_CLASSES, include_bg=False)
+    criterion = Stage1Loss(num_classes=NUM_CLASSES, include_bg=False,
+                           lambda_ctr=LAMBDA_CTR)
 
     scaler = torch.amp.GradScaler("cuda", enabled=AMP_ON and AMP_DTYPE == torch.float16)
 
-    # ---- resume if a checkpoint exists, otherwise start fresh ----
     start_epoch, best_val_loss = load_latest(model, optimizer, scheduler, scaler)
     os.makedirs("models", exist_ok=True)
     os.makedirs(CKPT_LOCAL, exist_ok=True)
@@ -334,18 +307,18 @@ def train():
         model.train()
         epoch_train_loss = 0
 
-        loop = tqdm(
-            train_loader, desc=f"Epoch {epoch + 1}/{EPOCHS} [Train]", leave=True
-        )
-
+        loop = tqdm(train_loader, desc=f"Epoch {epoch + 1}/{EPOCHS} [Train]",
+                    leave=True)
         optimizer.zero_grad(set_to_none=True)
 
-        for step, (imgs, masks) in enumerate(loop):
-            imgs, masks = imgs.to(DEVICE), masks.to(DEVICE)
+        for step, (imgs, masks, heats) in enumerate(loop):
+            imgs = imgs.to(DEVICE)
+            masks = masks.to(DEVICE)
+            heats = heats.to(DEVICE)
 
             with torch.amp.autocast("cuda", dtype=AMP_DTYPE, enabled=AMP_ON):
-                preds = model(imgs)
-                loss, loss_ce, loss_dice = criterion(preds, masks)
+                seg, ctr = model(imgs)
+                loss, l_ce, l_dice, l_ctr = criterion(seg, ctr, masks, heats)
 
             scaler.scale(loss / ACCUM_STEPS).backward()
 
@@ -355,48 +328,54 @@ def train():
                 optimizer.zero_grad(set_to_none=True)
 
             epoch_train_loss += loss.item()
-            loop.set_postfix(loss=loss.item(), ce=loss_ce.item(), dice=loss_dice.item())
+            loop.set_postfix(loss=loss.item(), ce=l_ce.item(),
+                             dice=l_dice.item(), ctr=l_ctr.item())
 
         model.eval()
         epoch_val_loss = 0
         epoch_val_fg = 0
-        dice_sum = torch.zeros(NUM_CLASSES, device=DEVICE)
-        dice_cnt = torch.zeros(NUM_CLASSES, device=DEVICE)
+        n_gt = n_hit = n_pred = 0
+        dist_sum = 0.0
 
         with torch.no_grad():
-            for imgs, masks in val_loader:
-                imgs, masks = imgs.to(DEVICE), masks.to(DEVICE)
+            for imgs, masks, heats in val_loader:
+                imgs = imgs.to(DEVICE)
+                masks = masks.to(DEVICE)
+                heats = heats.to(DEVICE)
 
                 with torch.amp.autocast("cuda", dtype=AMP_DTYPE, enabled=AMP_ON):
-                    preds = model(imgs)
+                    seg, ctr = model(imgs)
 
-                preds = preds.float()
-                loss, loss_ce, loss_dice = criterion(preds, masks)
+                seg = seg.float()
+                ctr = ctr.float()
+                loss, l_ce, l_dice, l_ctr = criterion(seg, ctr, masks, heats)
 
                 epoch_val_loss += loss.item()
-                epoch_val_fg += foreground_dice(preds, masks)
+                epoch_val_fg += foreground_dice(seg, masks)
 
-                d, present = hard_dice_stats(preds, masks)
-                dice_sum += d * present.float()
-                dice_cnt += present.float()
+                g, h, p, d = centroid_stats(ctr, heats)
+                n_gt += g
+                n_hit += h
+                n_pred += p
+                dist_sum += d
 
-            vis_pred = model(fixed_img).float()
-            save_visualization(epoch + 1, fixed_img, fixed_mask, vis_pred, vis_dir)
-
-        # per-class hard Dice over the val set, vertebrae only
-        per_class = dice_sum[1:] / dice_cnt[1:].clamp(min=1)
-        seen = dice_cnt[1:] > 0
-        avg_val_dice = per_class[seen].mean().item() if seen.any() else 0.0
+            vseg, vctr = model(fixed_img)
+            save_visualization(epoch + 1, fixed_img, fixed_mask, fixed_heat,
+                               vseg.float(), vctr.float(), vis_dir)
 
         avg_train_loss = epoch_train_loss / len(train_loader)
         avg_val_loss = epoch_val_loss / len(val_loader)
         avg_val_fg = epoch_val_fg / len(val_loader)
+        recall = n_hit / max(n_gt, 1)
+        precision = n_hit / max(n_pred, 1)
+        mean_d = dist_sum / max(n_hit, 1)
 
         print(f"Epoch {epoch + 1} Results:")
         print(f"  Train Loss   : {avg_train_loss:.4f}")
         print(f"  Val Loss     : {avg_val_loss:.4f}")
-        print(f"  Val FG Dice  : {avg_val_fg:.4f}   <- finding the spine")
-        print(f"  Val Mean Dice: {avg_val_dice:.4f}   <- vertebra labels (hard)")
+        print(f"  Val FG Dice  : {avg_val_fg:.4f}   <- headline, compare to 0.9262")
+        print(f"  Centroid     : recall {recall:.3f}  precision {precision:.3f}  "
+              f"mean dist {mean_d:.2f} mm  ({n_hit}/{n_gt} matched, {n_pred} predicted)")
         print("-" * 30)
 
         prev_lr = optimizer.param_groups[0]["lr"]
@@ -411,8 +390,6 @@ def train():
             print("  --> New Best Model Saved!")
             print("-" * 30)
 
-        # Full resumable checkpoint. Written last so best_val_loss above is
-        # already updated and gets stored with it.
         save_checkpoint(epoch, model, optimizer, scheduler, scaler, best_val_loss)
 
 

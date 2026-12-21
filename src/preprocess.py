@@ -11,31 +11,36 @@ RAW_DATA_DIR = "G:/OUR/data/raw/"
 PROCESSED_DIR = "../../../data/processed"
 
 # After nib.as_closest_canonical the array axes are (LR, PA, IS).
-# The LAST axis is head-to-foot, so it is the long one now. 160 mm covers about
-# six vertebrae, which is what makes identification possible at all.
-# Every dimension must be divisible by 16 because the model pools four times.
+# The LAST axis is head-to-foot, so it is the long one. 160 mm covers about six
+# vertebrae. Every dimension must be divisible by 16 because the model pools 4x.
 PATCH_SIZE = (96, 96, 160)
 
 NUM_PATCHES_PER_VOLUME = 30
 FG_PATCH_RATIO = 0.7        # share of patches centred on a vertebra
 JITTER_FRACTION = 0.25      # random offset of the centre, as a fraction of the patch
 
-# Intensity window. The old [-1000, 2000] squeezed all of the bone signal into a
-# thin slice of the output range. Bone lives roughly between 150 and 1500 HU.
-# These two numbers must match the inference script exactly.
+# Share of the FOREGROUND patches that deliberately centre on the topmost or
+# bottommost vertebra. The bottom vertebra of a volume scores 0.6995 against
+# 0.8141 at the top, and 26 of 103 validation volumes score under 0.50 there,
+# so the caudal edge needs to be oversampled rather than left to chance.
+EDGE_PATCH_RATIO = 0.15
+
+# Intensity window. Must match the inference script exactly.
 MIN_HU, MAX_HU = -1000, 2000
 
-# Save a whole-volume copy at coarse spacing. Tiny on disk and it is what the
-# stage-1 localisation network will train on.
+# Centroid heatmap sigma in mm. Recorded in the metadata so the dataset and the
+# metrics cannot silently disagree with preprocessing.
+CENTROID_SIGMA = 4.0
+
+# Save a whole-volume copy at coarse spacing.
 SAVE_COARSE = True
 COARSE_SPACING = 4.0
 
 SEED = 0
 
-# Storage dtypes. The old version saved float64 patches, which is 4x the disk
-# and 4x the dataloader IO for no benefit.
 IMG_DTYPE = np.float16
 MASK_DTYPE = np.uint8
+CTR_DTYPE = np.float32
 
 
 def load_nifti(path):
@@ -70,54 +75,75 @@ def _force_shape(mask, target_shape):
 def _crop_with_pad(arr, start, size, pad_value=0):
     """Crop arr at start for size, padding where the crop falls outside."""
     out = np.full(size, pad_value, dtype=arr.dtype)
-
     src_start = [max(0, s) for s in start]
     src_stop = [min(arr.shape[i], start[i] + size[i]) for i in range(3)]
     dst_start = [src_start[i] - start[i] for i in range(3)]
-
     if any(src_stop[i] <= src_start[i] for i in range(3)):
         return out
-
     src = tuple(slice(src_start[i], src_stop[i]) for i in range(3))
-    dst = tuple(
-        slice(dst_start[i], dst_start[i] + (src_stop[i] - src_start[i]))
-        for i in range(3)
-    )
+    dst = tuple(slice(dst_start[i], dst_start[i] + (src_stop[i] - src_start[i]))
+                for i in range(3))
     out[dst] = arr[src]
     return out
 
 
-def extract_patches(vol, mask, num_patches, rng):
-    """Class-balanced patch sampling.
+def compute_centroids(mask):
+    """Centre of mass of every labelled vertebra, in FULL-VOLUME voxel coords.
 
-    The old version picked a random foreground VOXEL, which weights each class by
-    its volume, so lumbar vertebrae were sampled several times more often than
-    cervical ones. This picks a class uniformly from the classes present in the
-    scan, then a voxel inside that class, then jitters the centre so the vertebra
-    is not always dead centre.
+    This has to happen on the whole volume, never per patch. A vertebra cut by a
+    patch boundary must keep its true centre, otherwise the centroid head is
+    trained to put peaks on patch faces.
+
+    Returns (N, 4) float32 = label, c0, c1, c2.
+    """
+    labels = np.unique(mask)
+    labels = labels[labels > 0]
+    if len(labels) == 0:
+        return np.zeros((0, 4), CTR_DTYPE)
+    coms = scipy.ndimage.center_of_mass(mask > 0, mask, labels.tolist())
+    out = np.zeros((len(labels), 4), CTR_DTYPE)
+    for i, (l, c) in enumerate(zip(labels, coms)):
+        out[i] = (float(l), float(c[0]), float(c[1]), float(c[2]))
+    return out
+
+
+def extract_patches(vol, mask, centroids, num_patches, rng):
+    """Class-balanced patch sampling, now also returning the patch origins.
+
+    A class is picked uniformly from the classes present, then a voxel inside
+    it, then the centre is jittered. A share EDGE_PATCH_RATIO of the foreground
+    patches is forced onto the first or last vertebra along the IS axis.
     """
     patch = np.array(PATCH_SIZE)
     jitter = np.maximum(1, (patch * JITTER_FRACTION).astype(int))
 
     fg = np.argwhere(mask > 0)
     if len(fg) == 0:
-        return [], []
+        return [], [], [], []
 
     fg_labels = mask[fg[:, 0], fg[:, 1], fg[:, 2]]
     classes = np.unique(fg_labels)
     by_class = {int(c): fg[fg_labels == c] for c in classes}
 
-    patches_img, patches_mask = [], []
+    # Topmost and bottommost vertebra along axis 2 (inferior-superior).
+    edge_classes = []
+    if len(centroids):
+        order = np.argsort(centroids[:, 3])
+        edge_classes = [int(centroids[order[0], 0]), int(centroids[order[-1], 0])]
+        edge_classes = [c for c in edge_classes if c in by_class]
+
+    patches_img, patches_mask, patches_ctr, starts = [], [], [], []
 
     for _ in range(num_patches):
         if rng.random() < FG_PATCH_RATIO:
-            c = int(rng.choice(classes))
+            if edge_classes and rng.random() < EDGE_PATCH_RATIO:
+                c = int(rng.choice(edge_classes))
+            else:
+                c = int(rng.choice(classes))
             pool = by_class[c]
             centre = pool[rng.integers(len(pool))].astype(int)
         else:
-            centre = np.array(
-                [rng.integers(max(1, s)) for s in vol.shape], dtype=int
-            )
+            centre = np.array([rng.integers(max(1, s)) for s in vol.shape], dtype=int)
 
         centre = centre + rng.integers(-jitter, jitter + 1, size=3)
         start = centre - patch // 2
@@ -130,24 +156,30 @@ def extract_patches(vol, mask, num_patches, rng):
         patches_img.append(_crop_with_pad(vol, start, PATCH_SIZE, pad_value=0.0))
         patches_mask.append(_crop_with_pad(mask, start, PATCH_SIZE, pad_value=0))
 
-    return patches_img, patches_mask
+        # Centroids in PATCH coordinates. Keep every vertebra of the volume,
+        # including ones outside this patch: the renderer needs the tails.
+        rel = centroids.copy()
+        if len(rel):
+            rel[:, 1:] -= np.asarray(start, dtype=CTR_DTYPE)
+        patches_ctr.append(rel.astype(CTR_DTYPE))
+        starts.append(np.asarray(start, dtype=np.int32))
+
+    return patches_img, patches_mask, patches_ctr, starts
 
 
 def process_dataset():
     assert all(s % 16 == 0 for s in PATCH_SIZE), (
-        f"PATCH_SIZE {PATCH_SIZE} must be divisible by 16 for a 4-level U-Net"
-    )
+        f"PATCH_SIZE {PATCH_SIZE} must be divisible by 16 for a 4-level U-Net")
 
     rng = np.random.default_rng(SEED)
 
     all_nifti_files = sorted(
-        glob.glob(os.path.join(RAW_DATA_DIR, "**/*.nii.gz"), recursive=True)
-    )
+        glob.glob(os.path.join(RAW_DATA_DIR, "**/*.nii.gz"), recursive=True))
     ct_files = [f for f in all_nifti_files if not f.endswith("_seg.nii.gz")]
 
     print(f"Found {len(ct_files)} CT volumes.")
     print(f"Patch size {PATCH_SIZE}, {NUM_PATCHES_PER_VOLUME} per volume, "
-          f"HU window [{MIN_HU}, {MAX_HU}]")
+          f"HU window [{MIN_HU}, {MAX_HU}], centroid sigma {CENTROID_SIGMA} mm")
 
     class_counts = np.zeros(256, dtype=np.int64)
     case_meta = {}
@@ -184,27 +216,33 @@ def process_dataset():
             for c in present:
                 class_counts[int(c)] += int((mask_1mm == c).sum())
 
+            centroids = compute_centroids(mask_1mm)
+
             base_name = os.path.basename(ct_path).split(".")[0]
             case_meta[base_name] = {
                 "split": split,
                 "shape_1mm": list(map(int, vol_1mm.shape)),
                 "native_zooms": [float(z) for z in vol_zooms[:3]],
                 "classes": list(map(int, present)),
+                "centroids": {int(r[0]): [float(r[1]), float(r[2]), float(r[3])]
+                              for r in centroids},
             }
 
-            img_patches, mask_patches = extract_patches(
-                vol_1mm, mask_1mm, NUM_PATCHES_PER_VOLUME, rng
-            )
+            img_patches, mask_patches, ctr_patches, starts = extract_patches(
+                vol_1mm, mask_1mm, centroids, NUM_PATCHES_PER_VOLUME, rng)
 
             img_dir = os.path.join(PROCESSED_DIR, split, "images")
             msk_dir = os.path.join(PROCESSED_DIR, split, "masks")
-            os.makedirs(img_dir, exist_ok=True)
-            os.makedirs(msk_dir, exist_ok=True)
+            ctr_dir = os.path.join(PROCESSED_DIR, split, "centroids")
+            for d in (img_dir, msk_dir, ctr_dir):
+                os.makedirs(d, exist_ok=True)
 
-            for i, (p_img, p_mask) in enumerate(zip(img_patches, mask_patches)):
+            for i, (p_img, p_mask, p_ctr) in enumerate(
+                    zip(img_patches, mask_patches, ctr_patches)):
                 save_name = f"{base_name}_patch{i}.npy"
                 np.save(os.path.join(img_dir, save_name), p_img.astype(IMG_DTYPE))
                 np.save(os.path.join(msk_dir, save_name), p_mask.astype(MASK_DTYPE))
+                np.save(os.path.join(ctr_dir, save_name), p_ctr.astype(CTR_DTYPE))
 
             if SAVE_COARSE:
                 cf = 1.0 / COARSE_SPACING
@@ -233,12 +271,12 @@ def process_dataset():
                 "max_hu": MAX_HU,
                 "target_spacing": [1.0, 1.0, 1.0],
                 "coarse_spacing": COARSE_SPACING if SAVE_COARSE else None,
+                "centroid_sigma_mm": CENTROID_SIGMA,
+                "edge_patch_ratio": EDGE_PATCH_RATIO,
                 "axis_order": "LR, PA, IS (RAS after as_closest_canonical)",
                 "cases": case_meta,
             },
-            f,
-            indent=2,
-        )
+            f, indent=2)
 
     print("\n--- Label frequency at 1 mm (voxels) ---")
     total = class_counts[1:].sum()
@@ -246,8 +284,7 @@ def process_dataset():
         if class_counts[c]:
             n_cases = sum(1 for m in case_meta.values() if c in m["classes"])
             print(f"  label {c:>2}: {class_counts[c]:>12,} voxels "
-                  f"({100 * class_counts[c] / max(total, 1):5.2f}%)  "
-                  f"in {n_cases} cases")
+                  f"({100 * class_counts[c] / max(total, 1):5.2f}%)  in {n_cases} cases")
     print(f"\nMetadata written to {os.path.join(PROCESSED_DIR, 'dataset_meta.json')}")
 
 
