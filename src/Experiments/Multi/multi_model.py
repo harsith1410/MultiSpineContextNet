@@ -109,7 +109,7 @@ class SpineResUNet(nn.Module):
         self,
         in_channels=1,
         out_channels=29,
-        base_filters=16,
+        base_filters=24,
         attn=None,
         deep_supervision=False,
     ):

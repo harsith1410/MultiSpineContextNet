@@ -8,7 +8,7 @@ import scipy.ndimage
 
 # ---------------- config ----------------
 RAW_DATA_DIR = "G:/OUR/data/raw/"
-PROCESSED_DIR = "../data/processed"
+PROCESSED_DIR = "../../../data/processed"
 
 # After nib.as_closest_canonical the array axes are (LR, PA, IS).
 # The LAST axis is head-to-foot, so it is the long one now. 160 mm covers about
