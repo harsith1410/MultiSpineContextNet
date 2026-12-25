@@ -16,6 +16,18 @@ VerSe'20 ranked on identification rate and Dice only. Hausdorff distance and
 localisation distance were VerSe'19 metrics and the official repo ships no
 script for them, because they are undefined for a vertebra the model missed.
 They are available here but off by default.
+
+NEW: chain decoding
+-------------------
+The previous run scored 0.9262 whole-mask Dice and 0.7928 per-vertebra Dice at
+an identification rate of 0.8761, with the whole-mask number flat across every
+identification bucket. All of the gap is naming. chain_decode.py reads the
+network's own posteriors and re-solves the naming as one ordered chain instead
+of a per-window vote.
+
+Every case is scored BOTH ways in a single pass, so the ablation is one run and
+there is no question of comparing against a differently seeded baseline. Set
+CHAIN_DECODE=0 to go back to the plain argmax.
 """
 
 import os
@@ -36,6 +48,7 @@ from tqdm import tqdm
 from multi_model import SpineResUNet
 import verse_data_utilities as dutils
 import verse_metrics as eutils
+from chain_decode import chain_decode, load_size_prior
 
 # ---------------- Config ----------------
 VAL_DIR = os.environ.get("VAL_DIR", "../../../data/raw/02_validation")
@@ -48,9 +61,27 @@ STRIDE = tuple(s // 2 for s in WINDOW_SIZE)
 NUM_CLASSES = 29
 MAX_VERT_IDX = dutils.MAX_VERT_IDX   # 28, because T13 is label 28 in VerSe'20
 
-MIRROR_TTA = False                   # see the note in predict_full_volume
-WITH_HAUSDORFF = False               # not a VerSe'20 metric, and slow
-SAVE_PLOTS = True
+
+def _flag(name, default="1"):
+    return os.environ.get(name, default) not in ("0", "", "false", "False")
+
+
+# Mirror TTA on the left-right axis only. Vertebra shape is mirror symmetric so
+# this is label preserving, it costs one extra forward pass a window, and it is
+# the cheapest variance reduction available. Flipping head to foot would turn
+# C1 into L5, which is why the axis is derived rather than assumed.
+MIRROR_TTA = _flag("MIRROR_TTA", "1")
+
+# Re-solve naming as an ordered chain. See chain_decode.py.
+CHAIN_DECODE = _flag("CHAIN_DECODE", "1")
+SIZE_PRIOR_PATH = os.environ.get("SIZE_PRIOR", "vert_size_prior.json")
+
+WITH_HAUSDORFF = _flag("WITH_HAUSDORFF", "0")
+SAVE_PLOTS = _flag("SAVE_PLOTS", "1")
+
+# Which variant's masks and plots get written to disk, and which one lands in
+# the compatibility copy at verse_metrics.csv.
+PRIMARY = "chain" if CHAIN_DECODE else "raw"
 
 # The accumulator holds NUM_CLASSES floats per voxel of the whole 1 mm volume,
 # which is the memory bottleneck, not the network.
@@ -143,7 +174,13 @@ def build_model(path):
     print(f"    architecture read from weights: {arch}")
 
     model = SpineResUNet(**arch).to(DEVICE)
-    model.load_state_dict(sd)
+    # The deep-supervision heads are not in an older checkpoint and are inert
+    # at inference, so a missing ds2/ds3 is expected and harmless.
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    extra = [k for k in missing if not k.startswith(("ds2.", "ds3."))]
+    if extra or unexpected:
+        raise RuntimeError(f"checkpoint mismatch: missing {extra}, "
+                           f"unexpected {list(unexpected)}")
     model.eval()
     return model, arch
 
@@ -221,10 +258,15 @@ def predict_full_volume(model, volume, flip_axis=None, num_classes=NUM_CLASSES):
                 patch = volume[sl]
 
                 with torch.amp.autocast("cuda", enabled=(DEVICE == "cuda")):
-                    probs = F.softmax(model(patch).float(), dim=1)
+                    out = model(patch)
+                    if isinstance(out, (tuple, list)):
+                        out = out[0]
+                    probs = F.softmax(out.float(), dim=1)
                     if MIRROR_TTA and flip_axis is not None:
                         ax = flip_axis + 2          # array axis -> tensor dim
                         flipped = model(torch.flip(patch, dims=[ax]))
+                        if isinstance(flipped, (tuple, list)):
+                            flipped = flipped[0]
                         probs = 0.5 * (probs + torch.flip(
                             F.softmax(flipped.float(), dim=1), dims=[ax]))
 
@@ -275,13 +317,67 @@ def save_comparison(img_1mm, gt_1mm, pred_1mm, path, title):
     plt.close(fig)
 
 
+# ---------------- Scoring ----------------
+def score_variant(pred_arr, gt_arr, affine, gt_ctd_arr):
+    """Metrics for one label map against the ground truth, both at 1 mm."""
+    pred_nib = nib.Nifti1Image(pred_arr.astype(np.uint8), affine)
+    pred_ctd = dutils.calc_centroids(pred_nib)
+    pred_ctd_arr = dutils.prepare_ctd_array(pred_ctd, MAX_VERT_IDX)
+    m = eutils.evaluate_volume(
+        pred_arr, gt_arr, gt_ctd_arr, pred_ctd_arr,
+        spacing=(1.0, 1.0, 1.0), with_hausdorff=WITH_HAUSDORFF,
+        max_vert_idx=MAX_VERT_IDX,
+    )
+    return m, pred_nib
+
+
+def write_reports(variant, results, per_label_rows, out_dir, also_plain=False):
+    csv_path = os.path.join(out_dir, f"verse_metrics_{variant}.csv")
+    with open(csv_path, "w", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["volume", "shape_1mm", "n_gt", "n_hits", "id_rate",
+                     "dice_per_vert", "dice_whole", "d_mean_mm", "hd_mm",
+                     "n_spurious"])
+        for r in results:
+            wr.writerow([r["volume"], "x".join(map(str, r["shape"])), r["n_gt"],
+                         r["n_hits"], f"{r['id_rate']:.4f}",
+                         f"{r['dice_per_vert']:.4f}", f"{r['dice_whole']:.4f}",
+                         f"{r['d_mean']:.3f}", f"{r['hd']:.3f}", r["n_spurious"]])
+
+    lbl_path = os.path.join(out_dir, f"verse_metrics_per_label_{variant}.csv")
+    with open(lbl_path, "w", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["volume", "label", "name", "dice", "hd_mm", "hit", "dist_mm"])
+        wr.writerows(per_label_rows)
+
+    if also_plain:
+        # Keep the old filenames working for anything downstream that reads them.
+        import shutil as _sh
+        _sh.copyfile(csv_path, os.path.join(out_dir, "verse_metrics.csv"))
+        _sh.copyfile(lbl_path, os.path.join(out_dir, "verse_metrics_per_label.csv"))
+    return csv_path, lbl_path
+
+
+def agg(results, key):
+    v = np.array([r[key] for r in results], float)
+    v = v[~np.isnan(v)]
+    return (v.mean(), v.std()) if v.size else (float("nan"), float("nan"))
+
+
 # ---------------- Main ----------------
 def main():
     print(f"--- Test inference on {DEVICE} ---")
     print(f"window {WINDOW_SIZE} stride {STRIDE} | HU [{MIN_HU}, {MAX_HU}] "
-          f"| scoring at 1mm isotropic | mirror TTA {MIRROR_TTA}")
+          f"| scoring at 1mm isotropic")
+    print(f"mirror TTA {MIRROR_TTA} | chain decoding {CHAIN_DECODE}")
     os.makedirs(os.path.join(OUT_DIR, "masks"), exist_ok=True)
     os.makedirs(os.path.join(OUT_DIR, "plots"), exist_ok=True)
+
+    size_prior = load_size_prior(SIZE_PRIOR_PATH) if CHAIN_DECODE else None
+    if CHAIN_DECODE:
+        print(f"size prior: {'loaded from ' + SIZE_PRIOR_PATH if size_prior else 'none'}"
+              f"  (build one with: python chain_decode.py --build-prior "
+              f"--raw_dir ../../../data/raw)")
 
     model, arch = build_model(MODEL_PATH)
 
@@ -289,7 +385,10 @@ def main():
     cases = [c for c in cases if c["msk"]]
     print(f"Found {len(cases)} test CT volumes with masks in {VAL_DIR}\n")
 
-    results, per_label_rows = [], []
+    variants = ["raw"] + (["chain"] if CHAIN_DECODE else [])
+    results = {v: [] for v in variants}
+    per_label_rows = {v: [] for v in variants}
+    chain_log = []
     used_json_ctd = 0
 
     for case in tqdm(cases, desc="Volumes"):
@@ -333,10 +432,22 @@ def main():
             x = torch.from_numpy(vol)[None, None].to(DEVICE)
             del vol
             scores = predict_full_volume(model, x, flip_axis=lr_axis(axcodes))
+            del x
             pred_arr = scores.argmax(dim=1)[0].numpy().astype(np.int32)
-            del scores, x
 
-            pred_1mm = nib.Nifti1Image(pred_arr.astype(np.uint8), img_1mm.affine)
+            preds = {"raw": pred_arr}
+            if CHAIN_DECODE:
+                # numpy() on the tensor is a view, so this does not copy the
+                # probability volume, and chain_decode only ever reads one
+                # instance bounding box at a time.
+                probs = scores[0].numpy()
+                decoded, info = chain_decode(pred_arr, probs, axcodes,
+                                             spacing=1.0, size_prior=size_prior)
+                preds["chain"] = decoded.astype(np.int32)
+                chain_log.append([name, info["n_instances"],
+                                  " ".join(map(str, info.get("argmax_labels", []))),
+                                  " ".join(map(str, info["labels"]))])
+            del scores
 
             # --- centroids, both at 1 mm in the same orientation ---
             gt_ctd = None
@@ -348,37 +459,33 @@ def main():
                     used_json_ctd += 1
             if gt_ctd is None:
                 gt_ctd = dutils.calc_centroids(msk_1mm)
-
-            pred_ctd = dutils.calc_centroids(pred_1mm)
-
             gt_ctd_arr = dutils.prepare_ctd_array(gt_ctd, MAX_VERT_IDX)
-            pred_ctd_arr = dutils.prepare_ctd_array(pred_ctd, MAX_VERT_IDX)
 
-            # --- score ---
-            m = eutils.evaluate_volume(
-                pred_arr, gt_arr, gt_ctd_arr, pred_ctd_arr,
-                spacing=(1.0, 1.0, 1.0), with_hausdorff=WITH_HAUSDORFF,
-                max_vert_idx=MAX_VERT_IDX,
-            )
-            m["volume"] = name
-            m["shape"] = tuple(gt_arr.shape)
-            results.append(m)
+            # --- score every variant on exactly the same inputs ---
+            line = [f"{name}:"]
+            primary_nib = None
+            for v in variants:
+                m, pred_nib = score_variant(preds[v], gt_arr, img_1mm.affine,
+                                            gt_ctd_arr)
+                m["volume"] = name
+                m["shape"] = tuple(gt_arr.shape)
+                results[v].append(m)
+                for c, val in m["per_label"].items():
+                    per_label_rows[v].append(
+                        [name, c, dutils.v_dict.get(c, str(c)),
+                         f"{val['dice']:.4f}", f"{val['hd']:.3f}",
+                         val["hit"], f"{val['dist']:.3f}"])
+                line.append(f"[{v}] id={m['id_rate']:.3f} "
+                            f"Dice={m['dice_per_vert']:.4f} "
+                            f"whole={m['dice_whole']:.4f}")
+                if v == PRIMARY:
+                    primary_nib = pred_nib
+            tqdm.write("  ".join(line))
 
-            for c, v in m["per_label"].items():
-                per_label_rows.append([name, c, dutils.v_dict.get(c, str(c)),
-                                       f"{v['dice']:.4f}", f"{v['hd']:.3f}",
-                                       v["hit"], f"{v['dist']:.3f}"])
-
-            tqdm.write(
-                f"{name}: id.rate={m['id_rate']:.3f} "
-                f"Dice(per-vert)={m['dice_per_vert']:.4f} "
-                f"Dice(whole)={m['dice_whole']:.4f} "
-                f"({m['n_hits']}/{m['n_gt']} vert, shape {m['shape']})"
-            )
-
-            nib.save(pred_1mm, os.path.join(OUT_DIR, "masks", f"{name}_pred_1mm.nii.gz"))
+            nib.save(primary_nib,
+                     os.path.join(OUT_DIR, "masks", f"{name}_pred_1mm.nii.gz"))
             if SAVE_PLOTS:
-                save_comparison(img_1mm, msk_1mm, pred_1mm,
+                save_comparison(img_1mm, msk_1mm, primary_nib,
                                 os.path.join(OUT_DIR, "plots", f"{name}_sagittal.png"),
                                 name)
 
@@ -388,80 +495,83 @@ def main():
         except Exception as e:
             tqdm.write(f"Error processing {name}: {type(e).__name__}: {e}")
 
-    if not results:
+    if not results["raw"]:
         print("No volumes processed.")
         return
 
     # ---------------- Reports ----------------
-    csv_path = os.path.join(OUT_DIR, "verse_metrics.csv")
-    with open(csv_path, "w", newline="") as f:
-        wr = csv.writer(f)
-        wr.writerow(["volume", "shape_1mm", "n_gt", "n_hits", "id_rate",
-                     "dice_per_vert", "dice_whole", "d_mean_mm", "hd_mm",
-                     "n_spurious"])
-        for r in results:
-            wr.writerow([r["volume"], "x".join(map(str, r["shape"])), r["n_gt"],
-                         r["n_hits"], f"{r['id_rate']:.4f}",
-                         f"{r['dice_per_vert']:.4f}", f"{r['dice_whole']:.4f}",
-                         f"{r['d_mean']:.3f}", f"{r['hd']:.3f}", r["n_spurious"]])
+    paths = {}
+    for v in variants:
+        paths[v] = write_reports(v, results[v], per_label_rows[v], OUT_DIR,
+                                 also_plain=(v == PRIMARY))
 
-    lbl_path = os.path.join(OUT_DIR, "verse_metrics_per_label.csv")
-    with open(lbl_path, "w", newline="") as f:
-        wr = csv.writer(f)
-        wr.writerow(["volume", "label", "name", "dice", "hd_mm", "hit", "dist_mm"])
-        wr.writerows(per_label_rows)
+    if chain_log:
+        with open(os.path.join(OUT_DIR, "chain_log.csv"), "w", newline="") as f:
+            wr = csv.writer(f)
+            wr.writerow(["volume", "n_instances", "argmax_labels", "decoded_labels"])
+            wr.writerows(chain_log)
 
-    def agg(key):
-        v = np.array([r[key] for r in results], float)
-        v = v[~np.isnan(v)]
-        return (v.mean(), v.std()) if v.size else (float("nan"), float("nan"))
+    print("\n" + "=" * 72)
+    print(f"VerSe test summary  |  {len(results['raw'])} volumes  |  run '{RUN_NAME}'")
+    print("=" * 72)
+    print(f"{'':<24}{'id rate':>12}{'Dice/vert':>12}{'Dice/whole':>12}{'spurious':>11}")
+    for v in variants:
+        r = results[v]
+        print(f"{v:<24}{agg(r, 'id_rate')[0] * 100:>11.2f}%"
+              f"{agg(r, 'dice_per_vert')[0] * 100:>11.2f}%"
+              f"{agg(r, 'dice_whole')[0] * 100:>11.2f}%"
+              f"{sum(x['n_spurious'] for x in r):>11}")
 
-    print("\n" + "=" * 64)
-    print(f"VerSe test summary  |  {len(results)} volumes  |  run '{RUN_NAME}'")
-    print("=" * 64)
-    print("VerSe'20 ranking metrics (scored at 1 mm isotropic)")
-    print(f"  Identification rate  : {agg('id_rate')[0] * 100:6.2f} %  "
-          f"(+/- {agg('id_rate')[1] * 100:.2f})")
-    print(f"  Dice, per vertebra   : {agg('dice_per_vert')[0] * 100:6.2f} %  "
-          f"(+/- {agg('dice_per_vert')[1] * 100:.2f})   <- quote this one")
-    print(f"  Dice, whole mask     : {agg('dice_whole')[0] * 100:6.2f} %  "
-          f"(+/- {agg('dice_whole')[1] * 100:.2f})   <- official notebook's call")
-    print("Not VerSe'20 metrics (no official script exists for these)")
-    print(f"  Localisation d_mean  : {agg('d_mean')[0]:6.2f} mm")
+    if len(variants) > 1:
+        d_id = agg(results["chain"], "id_rate")[0] - agg(results["raw"], "id_rate")[0]
+        d_dc = (agg(results["chain"], "dice_per_vert")[0]
+                - agg(results["raw"], "dice_per_vert")[0])
+        print(f"{'chain - raw':<24}{d_id * 100:>+11.2f}%{d_dc * 100:>+11.2f}%")
+        print("\n  Both rows come from the same forward passes, so the difference")
+        print("  is the decoder and nothing else.")
+
+    print("\nNot VerSe'20 metrics (no official script exists for these)")
+    print(f"  Localisation d_mean  : {agg(results[PRIMARY], 'd_mean')[0]:6.2f} mm")
     if WITH_HAUSDORFF:
-        print(f"  Hausdorff distance   : {agg('hd')[0]:6.2f} mm")
-    print("Bookkeeping")
-    total_gt = sum(r["n_gt"] for r in results)
-    total_hit = sum(r["n_hits"] for r in results)
-    print(f"  Vertebrae identified : {total_hit}/{total_gt} across all scans")
-    print(f"  Spurious labels      : {sum(r['n_spurious'] for r in results)} total")
-    print(f"  GT centroid source   : {used_json_ctd} from VerSe json, "
-          f"{len(results) - used_json_ctd} from mask centres of mass")
+        print(f"  Hausdorff distance   : {agg(results[PRIMARY], 'hd')[0]:6.2f} mm")
 
-    gap = agg("dice_whole")[0] - agg("dice_per_vert")[0]
+    rp = results[PRIMARY]
+    total_gt = sum(r["n_gt"] for r in rp)
+    total_hit = sum(r["n_hits"] for r in rp)
+    print("\nBookkeeping")
+    print(f"  Vertebrae identified : {total_hit}/{total_gt} across all scans")
+    print(f"  GT centroid source   : {used_json_ctd} from VerSe json, "
+          f"{len(rp) - used_json_ctd} from mask centres of mass")
+
+    gap = agg(rp, "dice_whole")[0] - agg(rp, "dice_per_vert")[0]
     print(f"\n  Naming gap (whole - per vertebra): {gap * 100:.2f} points")
     print("  A large gap means the bone is found and then mislabelled, so the")
     print("  next win is in identification, not in segmentation.")
 
-    worst = min(results, key=lambda r: r["dice_per_vert"])
+    worst = min(rp, key=lambda r: r["dice_per_vert"])
     print(f"\n  Worst volume: {worst['volume']} "
           f"(Dice {worst['dice_per_vert']:.4f}, id.rate {worst['id_rate']:.3f})")
-    print(f"  Per-volume : {csv_path}")
-    print(f"  Per-label  : {lbl_path}")
+    for v in variants:
+        print(f"  [{v}] per-volume {paths[v][0]}")
+        print(f"  [{v}] per-label  {paths[v][1]}")
 
     with open(os.path.join(OUT_DIR, "summary.json"), "w") as f:
         json.dump({
             "run": RUN_NAME, "model": MODEL_PATH, "architecture": arch,
-            "n_volumes": len(results),
+            "n_volumes": len(rp),
             "scored_at": "1mm isotropic (official VerSe protocol)",
-            "id_rate": agg("id_rate")[0],
-            "dice_per_vert": agg("dice_per_vert")[0],
-            "dice_whole": agg("dice_whole")[0],
-            "d_mean_mm": agg("d_mean")[0],
-            "hd_mm": agg("hd")[0] if WITH_HAUSDORFF else None,
+            "variants": {
+                v: {"id_rate": agg(results[v], "id_rate")[0],
+                    "dice_per_vert": agg(results[v], "dice_per_vert")[0],
+                    "dice_whole": agg(results[v], "dice_whole")[0],
+                    "n_spurious": int(sum(x["n_spurious"] for x in results[v]))}
+                for v in variants
+            },
+            "primary": PRIMARY,
             "window": list(WINDOW_SIZE), "stride": list(STRIDE),
-            "mirror_tta": MIRROR_TTA, "hu_window": [MIN_HU, MAX_HU],
-            "img_resample_order": IMG_ORDER,
+            "mirror_tta": MIRROR_TTA, "chain_decode": CHAIN_DECODE,
+            "size_prior": bool(size_prior),
+            "hu_window": [MIN_HU, MAX_HU], "img_resample_order": IMG_ORDER,
         }, f, indent=2)
 
 

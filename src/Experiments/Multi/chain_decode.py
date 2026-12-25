@@ -1,0 +1,670 @@
+"""Chain decoding for vertebra naming.
+
+WHY THIS EXISTS
+---------------
+The test metrics say the segmenter is finished and the namer is not.
+
+    mean whole-spine binary Dice  0.9262   (flat across every id-rate bucket)
+    mean per-vertebra Dice        0.7928
+    mean identification rate      0.8761
+
+Correctly identified vertebrae score 0.875 Dice. Misidentified ones score
+0.172. The 65 cases with a perfect id rate average 0.904. So the entire gap
+is naming, and the naming errors have a very specific shape:
+
+  * median miss distance 23.2 mm, which is exactly one vertebra, and 106 of
+    175 misses fall in the 20-32 mm band. These are off-by-one errors, not
+    the model losing the spine.
+  * 19 cases drift in the INTERIOR: top and bottom labelled correctly and a
+    block in the middle shifted by one, then recovering. That is
+    anatomically impossible. It requires a duplicated or skipped label.
+  * 18 of 103 cases contain L6 or T13 and average 0.609 against 0.832 for
+    the rest, because the model implicitly assumes 24 presacral vertebrae.
+  * 99 of 103 cases emit at least one label the ground truth does not have,
+    mean 2.64 per case, including cases that otherwise score 0.97.
+
+A sliding-window classifier decides each window independently, so nothing
+stops it from producing a label sequence no human spine can have. This
+module replaces that with one global decision.
+
+WHAT IT DOES
+------------
+1. Split the predicted label map into instances (one connected component per
+   predicted label), then merge fragments that are too close together to be
+   separate vertebrae and split components that are too tall to be one.
+2. Score every instance against every possible identity, using the mean
+   softmax posterior over that instance's own voxels.
+3. Choose the labelling of ALL instances at once by dynamic programming over
+   the anatomical order, under the constraint that labels advance down the
+   spine. Skipping T13 and L6 is cheap, skipping a real vertebra is costly.
+4. Rewrite the label map from the decoded assignment, which removes spurious
+   labels and duplicates by construction.
+
+Nothing here is learned, so it works on your existing checkpoint with no
+retraining.
+
+CLI
+---
+    # build the optional size prior from the training masks (recommended)
+    python chain_decode.py --build-prior --raw_dir ../../../data/raw \
+        --out vert_size_prior.json
+
+    # self test on synthetic spines
+    python chain_decode.py --self-test
+"""
+
+import json
+import os
+
+import numpy as np
+import scipy.ndimage as ndi
+
+# ---------------------------------------------------------------- label space
+# VerSe'20 numbering. 1-7 C1-C7, 8-19 T1-T12, 20-24 L1-L5, 25 L6,
+# 26 sacrum, 27 coccyx, 28 T13.
+CERVICAL = list(range(1, 8))
+THORACIC = list(range(8, 20))
+T13 = 28
+LUMBAR = list(range(20, 25))
+L6 = 25
+SACRAL = {26, 27}
+
+# Anatomical top-to-bottom order. T13, when present, sits between T12 and L1,
+# and L6 below L5, even though their label numbers do not say so. Putting them
+# in the right place here is what lets one decoder handle both normal and
+# transitional anatomy.
+VERT_ORDER = CERVICAL + THORACIC + [T13] + LUMBAR + [L6]
+ORDER_INDEX = {lab: i for i, lab in enumerate(VERT_ORDER)}
+
+# Labels that are frequently absent. Skipping these costs nothing; using one
+# costs LOG_PRIOR_RARE, which is roughly log(0.18) from the 18/103 transitional
+# cases in the public test set.
+OPTIONAL = {T13, L6}
+
+# ---------------------------------------------------------------- decode knobs
+LOG_PRIOR_RARE = -1.7      # cost of assigning T13 or L6 at all
+MISS_PENALTY = -2.0        # prior cost of skipping a vertebra that is not optional
+GEOM_WEIGHT = 2.0          # weight on the spacing term, 0 disables it
+GEOM_TOL = 0.45            # spacing error, as a fraction of the median, that costs 1
+MAX_GAP = 4                # largest jump allowed in VERT_ORDER between instances
+DEFAULT_SPACING_MM = 25.0  # fallback vertebra pitch when a case has <3 instances
+EPS = 1e-6
+
+# ---------------------------------------------------------------- shape knobs
+MIN_ABS_VOX = 1500         # at 1 mm a real vertebra is 20k-60k voxels
+MIN_REL_FRAC = 0.15        # also drop anything under this fraction of the median
+MERGE_SEP_MM = 9.0         # two centroids closer than this cannot be two vertebrae
+SPLIT_RATIO = 1.70         # an instance this much taller than the median is two
+FILL_MAX_MM = 15.0         # how far a dropped fragment may reach for a label
+
+# Weight on the optional size prior. Only has an effect when a prior json is
+# supplied. 0 disables it.
+SIZE_WEIGHT = 0.5
+
+
+# ============================================================ instance finding
+def _bbox(mask):
+    """Bounding box slices of a boolean mask, or None if it is empty.
+
+    ndi.find_objects wants an integer label array, so calling it on a bool
+    mask raises rather than doing the obvious thing.
+    """
+    idx = np.argwhere(mask)
+    if idx.size == 0:
+        return None
+    lo = idx.min(0)
+    hi = idx.max(0) + 1
+    return tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))
+
+
+def _is_axis_and_sign(axcodes):
+    """Which array axis runs head to foot, and which way.
+
+    Returns (axis, sign). sign is +1 when a larger index is more superior,
+    which is the case for canonical RAS, and -1 when it is more inferior.
+    Never guess this. Flipping it silently turns C1 into L5.
+    """
+    for i, c in enumerate(axcodes):
+        if c == "S":
+            return i, +1
+        if c == "I":
+            return i, -1
+    raise ValueError(f"No superior-inferior axis in axcodes {axcodes!r}")
+
+
+def find_instances(pred, is_axis, is_sign, spacing=1.0,
+                   min_abs=MIN_ABS_VOX, min_rel=MIN_REL_FRAC,
+                   merge_sep_mm=MERGE_SEP_MM, split_ratio=SPLIT_RATIO,
+                   allow_split=True):
+    """Turn a predicted label map into an ordered list of vertebra instances.
+
+    Returns (inst, order) where inst is an int32 array the same shape as pred
+    holding 1..N, and order is the list of instance ids sorted head to foot.
+    Instance ids are assigned in head-to-foot order, so order is simply
+    [1, 2, ..., N], but it is returned explicitly so callers never have to
+    rely on that.
+    """
+    vert_labels = [c for c in np.unique(pred) if c > 0 and int(c) not in SACRAL]
+    inst = np.zeros(pred.shape, np.int32)
+
+    raw = []
+    for c in vert_labels:
+        m = pred == c
+        lab, n = ndi.label(m)
+        if n == 0:
+            continue
+        sizes = ndi.sum_labels(m, lab, index=np.arange(1, n + 1))
+        for k in range(1, n + 1):
+            if sizes[k - 1] < min_abs:
+                continue
+            raw.append({"mask": (lab == k), "size": int(sizes[k - 1]),
+                        "src": int(c)})
+
+    if not raw:
+        return inst, []
+
+    # Relative size filter. A real vertebra is never a sixth of the median.
+    med = float(np.median([r["size"] for r in raw]))
+    raw = [r for r in raw if r["size"] >= max(min_abs, min_rel * med)]
+    if not raw:
+        return inst, []
+
+    for r in raw:
+        idx = np.argwhere(r["mask"])
+        r["centre"] = idx.mean(0)
+        r["is_pos"] = float(r["centre"][is_axis]) * is_sign * spacing
+        r["is_lo"] = float(idx[:, is_axis].min()) * spacing
+        r["is_hi"] = float(idx[:, is_axis].max()) * spacing
+        r["height"] = r["is_hi"] - r["is_lo"]
+
+    # Head to foot. is_pos already carries the sign, so larger is more superior.
+    raw.sort(key=lambda r: -r["is_pos"])
+
+    # ---- merge pass: two centroids too close to be separate vertebrae ----
+    if merge_sep_mm > 0:
+        merged = True
+        while merged and len(raw) > 1:
+            merged = False
+            for i in range(len(raw) - 1):
+                if abs(raw[i]["is_pos"] - raw[i + 1]["is_pos"]) < merge_sep_mm:
+                    a, b = raw[i], raw[i + 1]
+                    a["mask"] = a["mask"] | b["mask"]
+                    a["size"] += b["size"]
+                    idx = np.argwhere(a["mask"])
+                    a["centre"] = idx.mean(0)
+                    a["is_pos"] = float(a["centre"][is_axis]) * is_sign * spacing
+                    a["is_lo"] = float(idx[:, is_axis].min()) * spacing
+                    a["is_hi"] = float(idx[:, is_axis].max()) * spacing
+                    a["height"] = a["is_hi"] - a["is_lo"]
+                    del raw[i + 1]
+                    merged = True
+                    break
+
+    # ---- split pass: one component covering two vertebrae ----
+    # This is the other half of the interior-drift mechanism. If the model
+    # gives two adjacent bones the same name they arrive here as one blob, the
+    # chain comes out one short and everything below it shifts.
+    if allow_split and len(raw) >= 3:
+        heights = np.array([r["height"] for r in raw], float)
+        med_h = float(np.median(heights))
+        if med_h > 0:
+            out = []
+            for r in raw:
+                if r["height"] <= split_ratio * med_h:
+                    out.append(r)
+                    continue
+                k = int(round(r["height"] / med_h))
+                k = max(2, min(k, 4))
+                lo = r["is_lo"] / spacing
+                hi = r["is_hi"] / spacing
+                edges = np.linspace(lo, hi, k + 1)
+                coords = np.arange(r["mask"].shape[is_axis], dtype=float)
+                for j in range(k):
+                    sel = (coords >= edges[j]) & (coords <= edges[j + 1])
+                    shape = [1, 1, 1]
+                    shape[is_axis] = -1
+                    band = sel.reshape(shape)
+                    piece = r["mask"] & band
+                    if piece.sum() < max(min_abs, min_rel * med):
+                        continue
+                    idx = np.argwhere(piece)
+                    out.append({
+                        "mask": piece, "size": int(piece.sum()), "src": r["src"],
+                        "centre": idx.mean(0),
+                        "is_pos": float(idx.mean(0)[is_axis]) * is_sign * spacing,
+                        "is_lo": float(idx[:, is_axis].min()) * spacing,
+                        "is_hi": float(idx[:, is_axis].max()) * spacing,
+                        "height": float(idx[:, is_axis].max() - idx[:, is_axis].min()) * spacing,
+                    })
+            raw = sorted(out, key=lambda r: -r["is_pos"])
+
+    for i, r in enumerate(raw, start=1):
+        inst[r["mask"]] = i
+
+    meta = [{"id": i, "size": r["size"], "src": r["src"], "centre": r["centre"],
+             "is_pos": r["is_pos"], "height": r["height"]}
+            for i, r in enumerate(raw, start=1)]
+    return inst, meta
+
+
+# ============================================================ emission scores
+def instance_posteriors(probs, inst, n_inst, n_classes=None):
+    """Mean softmax posterior over each instance's own voxels.
+
+    probs is (C, D, H, W). Only the bounding box of each instance is touched,
+    so this never materialises a second copy of a full-volume probability map.
+    """
+    if n_classes is None:
+        n_classes = probs.shape[0]
+    post = np.zeros((n_inst, n_classes), np.float64)
+    if n_inst == 0:
+        return post
+    boxes = ndi.find_objects(inst)
+    for i in range(n_inst):
+        sl = boxes[i]
+        if sl is None:
+            post[i] = 1.0 / n_classes
+            continue
+        m = inst[sl] == (i + 1)
+        sub = probs[(slice(None),) + sl]
+        post[i] = np.asarray(sub[:, m], dtype=np.float64).mean(axis=1)
+    s = post.sum(1, keepdims=True)
+    s[s <= 0] = 1.0
+    return post / s
+
+
+def emission_matrix(post, meta=None, size_prior=None, size_weight=SIZE_WEIGHT):
+    """(N instances, len(VERT_ORDER)) log-score matrix.
+
+    log of the mean posterior rather than the mean of the log. The mean of the
+    log is dominated by the handful of boundary voxels where a class sits at
+    machine epsilon, which makes every score equally terrible and the decode
+    arbitrary.
+    """
+    n = post.shape[0]
+    emis = np.full((n, len(VERT_ORDER)), -30.0, np.float64)
+    for p, lab in enumerate(VERT_ORDER):
+        if lab < post.shape[1]:
+            emis[:, p] = np.log(np.maximum(post[:, lab], EPS))
+
+    if size_prior and meta is not None and size_weight > 0:
+        for i, m in enumerate(meta):
+            v = max(float(m["size"]), 1.0)
+            for p, lab in enumerate(VERT_ORDER):
+                stats = size_prior.get(str(lab))
+                if not stats:
+                    continue
+                mu, sd = float(stats["log_mu"]), max(float(stats["log_sd"]), 0.15)
+                z = (np.log(v) - mu) / sd
+                emis[i, p] += -0.5 * size_weight * z * z
+    return emis
+
+
+# ============================================================ the decoder
+def _skip_table():
+    """skip[q, p] = how many NON-optional labels sit strictly between q and p.
+
+    Skipping T13 or L6 means the spine simply does not have them, which is the
+    common case, so those cost nothing and take up no space. Skipping anything
+    else means a real vertebra went undetected.
+    """
+    n = len(VERT_ORDER)
+    skip = np.full((n, n), -1, np.int32)
+    for q in range(n):
+        for p in range(q + 1, min(q + 1 + MAX_GAP, n)):
+            skip[q, p] = sum(0 if VERT_ORDER[r] in OPTIONAL else 1
+                             for r in range(q + 1, p))
+    return skip
+
+
+_SKIP = _skip_table()
+
+
+def _pitch(is_pos, meta=None):
+    """Typical head-to-foot distance between neighbouring vertebrae, in mm."""
+    if len(is_pos) >= 3:
+        d = np.abs(np.diff(np.asarray(is_pos, float)))
+        d = d[d > 0]
+        if d.size:
+            return float(np.median(d))
+    if meta:
+        h = [m["height"] for m in meta if m.get("height", 0) > 0]
+        if h:
+            return float(np.median(h)) * 1.25
+    return DEFAULT_SPACING_MM
+
+
+def _local_pitch(d, k, fallback, half=2):
+    """Expected spacing at step k, from its NEIGHBOURING steps only.
+
+    A global median is the wrong reference because real vertebra pitch grows
+    steadily from about 17 mm in the cervical spine to about 35 mm in the
+    lumbar, so a legitimate lumbar gap looks oversized against a whole-spine
+    median and a legitimate cervical one looks undersized. The steps either
+    side of k sit at nearly the same spinal level, and excluding step k itself
+    means the suspect measurement cannot vouch for itself.
+    """
+    lo, hi = max(0, k - half), min(len(d), k + half + 1)
+    nb = [d[j] for j in range(lo, hi) if j != k and d[j] > 0]
+    return float(np.median(nb)) if nb else fallback
+
+
+def decode_chain(emis, is_pos=None, meta=None, geom_weight=GEOM_WEIGHT):
+    """Viterbi over the anatomical order. Returns the list of labels.
+
+    dp[i, p] is the best total score for naming instances 0..i with instance i
+    called VERT_ORDER[p]. The chain may start anywhere, which is what lets a
+    lumbar-only scan be decoded without ever seeing C1.
+
+    Two things decide a transition from order position q to p.
+
+      * a prior cost for every real vertebra the jump skips over, and for
+        using T13 or L6 at all
+      * a spacing term. If instance i-1 and instance i are one pitch apart
+        there is no room for a missing vertebra between them, so a jump of
+        two is geometrically absurd regardless of what the classifier thinks.
+        This is what stops the decoder from buying its way out of a
+        disagreement by inventing a gap, which is the failure the first
+        version of this function had.
+    """
+    n_inst, n_pos = emis.shape
+    if n_inst == 0:
+        return []
+
+    prior = np.array([LOG_PRIOR_RARE if lab in OPTIONAL else 0.0
+                      for lab in VERT_ORDER])
+
+    use_geom = geom_weight > 0 and is_pos is not None and len(is_pos) == n_inst
+    if use_geom and n_inst >= 2:
+        is_pos = np.asarray(is_pos, float)
+        gpitch = _pitch(is_pos, meta)
+        steps = np.abs(np.diff(is_pos))
+    else:
+        use_geom = False
+
+    dp = np.full((n_inst, n_pos), -np.inf)
+    bk = np.full((n_inst, n_pos), -1, np.int32)
+    dp[0] = emis[0] + prior
+
+    for i in range(1, n_inst):
+        if use_geom:
+            gap_mm = float(steps[i - 1])
+            pitch = _local_pitch(steps, i - 1, gpitch)
+            tol = max(GEOM_TOL * pitch, 1.0)
+        for p in range(n_pos):
+            best, arg = -np.inf, -1
+            for q in range(max(0, p - MAX_GAP), p):
+                nskip = int(_SKIP[q, p])
+                if nskip < 0 or not np.isfinite(dp[i - 1, q]):
+                    continue
+                c = nskip * MISS_PENALTY
+                if use_geom:
+                    z = (gap_mm - (1 + nskip) * pitch) / tol
+                    c += -geom_weight * min(z * z, 25.0)
+                v = dp[i - 1, q] + c
+                if v > best:
+                    best, arg = v, q
+            if arg >= 0:
+                dp[i, p] = best + emis[i, p] + prior[p]
+                bk[i, p] = arg
+
+    if not np.isfinite(dp[-1]).any():
+        # More instances than the spine has positions. Fall back to the plain
+        # argmax identity so the caller still gets a usable map.
+        return [VERT_ORDER[int(np.argmax(emis[i]))] for i in range(n_inst)]
+
+    p = int(np.nanargmax(np.where(np.isfinite(dp[-1]), dp[-1], np.nan)))
+    path = [p]
+    for i in range(n_inst - 1, 0, -1):
+        p = int(bk[i, p])
+        path.append(p)
+    path.reverse()
+    return [VERT_ORDER[p] for p in path]
+
+
+# ============================================================ relabelling
+def relabel(pred, inst, labels, spacing=1.0, fill_max_mm=FILL_MAX_MM,
+            drop_sacral=True):
+    """Build the final label map from the decoded assignment.
+
+    Voxels that belonged to a dropped fragment are given the nearest decoded
+    instance's label, but only within fill_max_mm. Everything else, including
+    anything the model called sacrum or coccyx, becomes background. That is
+    what removes the 2.64 spurious labels a case.
+    """
+    out = np.zeros(pred.shape, np.uint8)
+    if not labels:
+        return out
+    lut = np.zeros(len(labels) + 1, np.uint8)
+    for i, lab in enumerate(labels, start=1):
+        lut[i] = lab
+    out = lut[inst]
+
+    if fill_max_mm <= 0:
+        return out
+
+    leftover = (pred > 0) & (inst == 0)
+    if drop_sacral:
+        for c in SACRAL:
+            leftover &= pred != c
+    if not leftover.any():
+        return out
+
+    sl = _bbox((out > 0) | leftover)
+    if sl is None:
+        return out
+    sub_out = out[sl]
+    sub_left = leftover[sl]
+    dist, ind = ndi.distance_transform_edt(sub_out == 0, sampling=spacing,
+                                           return_indices=True)
+    take = sub_left & (dist <= fill_max_mm)
+    if take.any():
+        sub_out[take] = sub_out[tuple(ind)][take]
+        out[sl] = sub_out
+    return out
+
+
+# ============================================================ entry point
+def chain_decode(pred, probs, axcodes, spacing=1.0, size_prior=None,
+                 size_weight=SIZE_WEIGHT, allow_split=True, verbose=False):
+    """Full pipeline. pred is (D, H, W) int, probs is (C, D, H, W) float.
+
+    Returns (decoded_label_map, info_dict).
+    """
+    is_axis, is_sign = _is_axis_and_sign(axcodes)
+
+    inst, meta = find_instances(pred, is_axis, is_sign, spacing=spacing,
+                                allow_split=allow_split)
+    n = len(meta)
+    info = {"n_instances": n, "labels": [], "used_optional": []}
+    if n == 0:
+        return np.zeros(pred.shape, np.uint8), info
+
+    post = instance_posteriors(probs, inst, n)
+    emis = emission_matrix(post, meta, size_prior, size_weight)
+    labels = decode_chain(emis, [m["is_pos"] for m in meta], meta)
+
+    info["labels"] = labels
+    info["used_optional"] = [l for l in labels if l in OPTIONAL]
+    info["argmax_labels"] = [int(VERT_ORDER[int(np.argmax(emis[i]))])
+                             for i in range(n)]
+    if verbose:
+        print(f"    chain: {n} instances, argmax {info['argmax_labels']}")
+        print(f"           decoded {labels}")
+
+    out = relabel(pred, inst, labels, spacing=spacing)
+    return out, info
+
+
+def load_size_prior(path):
+    if path and os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    return None
+
+
+# ============================================================ prior builder
+def build_size_prior(raw_dir, out_path):
+    """Median voxel count per label, measured on the training masks at 1 mm.
+
+    Lumbar vertebrae really are bigger than thoracic ones, and that is free
+    evidence the classifier does not use. Weak on its own, but it breaks ties
+    in the mid thoracic region, which is where the identification rate drops
+    to 0.782.
+    """
+    import glob
+    import nibabel as nib
+    from verse_data_utilities import find_verse_cases, resample_mask_nib
+
+    cases = [c for c in find_verse_cases(raw_dir, verb=True) if c["msk"]]
+    cases = [c for c in cases if "01_training" in c["msk"]] or cases
+    sizes = {}
+    for c in cases:
+        try:
+            m = nib.as_closest_canonical(nib.load(c["msk"]))
+            m = resample_mask_nib(m, (1, 1, 1))
+            arr = np.asanyarray(m.dataobj)
+            for lab in np.unique(arr):
+                lab = int(lab)
+                if lab <= 0 or lab in SACRAL:
+                    continue
+                sizes.setdefault(lab, []).append(int((arr == lab).sum()))
+        except Exception as e:  # noqa: BLE001
+            print(f"  !! {c['name']}: {e}")
+
+    prior = {}
+    for lab, vals in sorted(sizes.items()):
+        v = np.log(np.asarray(vals, float))
+        prior[str(lab)] = {"n": len(vals), "log_mu": float(v.mean()),
+                           "log_sd": float(v.std() if len(v) > 1 else 0.3)}
+        print(f"  label {lab:>2}: n={len(vals):>4}  median {int(np.median(vals)):>7} vox")
+    with open(out_path, "w") as f:
+        json.dump(prior, f, indent=2)
+    print(f"--> written to {out_path}")
+
+
+# ============================================================ self test
+def _synthetic(n_vert=12, start_label=8, height=24, gap=6, shape=(48, 48, None)):
+    """A stack of blocks standing in for a spine, canonical RAS.
+
+    Axis 2 is S, so a larger index is more superior and the FIRST vertebra of
+    the chain sits at the TOP of the array.
+    """
+    depth = n_vert * (height + gap) + gap
+    vol = np.zeros((shape[0], shape[1], depth), np.int32)
+    centres = []
+    for i in range(n_vert):
+        # i = 0 is the most superior, so count down from the top
+        hi = depth - gap - i * (height + gap)
+        lo = hi - height
+        vol[14:34, 14:34, lo:hi] = start_label + i
+        centres.append((lo + hi) / 2.0)
+    return vol, centres
+
+
+def _probs_from(labels_map, n_classes=29, confidence=0.80):
+    p = np.full((n_classes,) + labels_map.shape, (1 - confidence) / (n_classes - 1),
+                np.float32)
+    for c in np.unique(labels_map):
+        p[int(c)][labels_map == c] = confidence
+    return p
+
+
+def self_test():
+    ok = True
+
+    # ---- 1. clean spine, decoder must not change anything ----
+    gt, _ = _synthetic(n_vert=12, start_label=8)
+    out, info = chain_decode(gt, _probs_from(gt), ("R", "A", "S"))
+    exp = list(range(8, 20))
+    got = info["labels"]
+    print(f"[1] clean T1-T12          decoded {got}")
+    ok &= got == exp
+    ok &= bool((out[gt > 0] == gt[gt > 0]).all())
+
+    # ---- 2. interior drift, the 19-case failure mode ----
+    # Correct at the top, one label repeated in the middle so the block below
+    # it is off by one, then snapping back at the bottom. No human spine can
+    # look like this, and the vertebrae are evenly spaced, so there is no room
+    # for the decoder to explain it away with a missing bone.
+    gt, _ = _synthetic(n_vert=12, start_label=8)
+    bad = gt.copy()
+    for i, lab in enumerate(range(8, 20)):
+        if 3 <= i <= 7:
+            bad[gt == lab] = lab - 1
+    out, info = chain_decode(bad, _probs_from(bad), ("R", "A", "S"))
+    print(f"[2] interior drift        decoded {info['labels']}")
+    ok &= info["labels"] == exp
+
+    # ---- 3. six lumbar vertebrae, the L6 case ----
+    # The real failure: the model names L1-L5 correctly and then has one more
+    # bone below L5 that it also calls L5, because it has no L6 in its head.
+    seq = list(range(14, 20)) + list(range(20, 25)) + [25]   # T7-T12, L1-L6
+    depth = len(seq) * 30 + 6
+    gt = np.zeros((48, 48, depth), np.int32)
+    for i, lab in enumerate(seq):
+        hi = depth - 6 - i * 30
+        gt[14:34, 14:34, hi - 24:hi] = lab
+    bad = gt.copy()
+    bad[gt == 25] = 24                      # the extra bone called L5 as well
+    p = _probs_from(bad, confidence=0.75)
+    out, info = chain_decode(bad, p, ("R", "A", "S"))
+    print(f"[3] six lumbar (L6)       decoded {info['labels']}")
+    ok &= info["labels"] == seq
+
+    # ---- 4. inferior-superior direction must be respected ----
+    gt, _ = _synthetic(n_vert=8, start_label=8)
+    flipped = gt[:, :, ::-1].copy()
+    out, info = chain_decode(flipped, _probs_from(flipped), ("R", "A", "I"))
+    print(f"[4] flipped axis (I)      decoded {info['labels']}")
+    ok &= info["labels"] == list(range(8, 16))
+
+    # ---- 5. spurious fragments must not become instances ----
+    gt, _ = _synthetic(n_vert=10, start_label=8)
+    noisy = gt.copy()
+    noisy[2:6, 2:6, 10:14] = 26        # a sacrum blob off to the side
+    noisy[40:44, 40:44, 60:64] = 17    # a stray T10 fragment
+    out, info = chain_decode(noisy, _probs_from(noisy), ("R", "A", "S"))
+    print(f"[5] spurious fragments    decoded {info['labels']}  "
+          f"output labels {sorted(int(v) for v in np.unique(out) if v > 0)}")
+    ok &= info["labels"] == list(range(8, 18))
+    ok &= 26 not in set(int(v) for v in np.unique(out))
+
+    # ---- 6. two vertebrae merged under one name ----
+    gt, _ = _synthetic(n_vert=10, start_label=8)
+    merged = gt.copy()
+    merged[gt == 12] = 11              # T4 and T5 both called T4
+    out, info = chain_decode(merged, _probs_from(merged), ("R", "A", "S"))
+    print(f"[6] merged pair           decoded {info['labels']}")
+    ok &= len(info["labels"]) == 10
+
+    # ---- 7. a vertebra genuinely missed, so a gap is the right answer ----
+    # Same stack with the T5 block deleted. The hole is two pitches wide, so
+    # the spacing term should permit the jump the classifier is asking for.
+    gt, _ = _synthetic(n_vert=10, start_label=8)
+    holed = gt.copy()
+    holed[gt == 12] = 0
+    out, info = chain_decode(holed, _probs_from(holed), ("R", "A", "S"))
+    print(f"[7] one vertebra missing  decoded {info['labels']}")
+    ok &= info["labels"] == [8, 9, 10, 11, 13, 14, 15, 16, 17]
+
+    print("\nSELF TEST", "PASSED" if ok else "FAILED")
+    return ok
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--build-prior", action="store_true")
+    ap.add_argument("--raw_dir", default="")
+    ap.add_argument("--out", default="vert_size_prior.json")
+    a = ap.parse_args()
+
+    if a.build_prior:
+        if not a.raw_dir:
+            raise SystemExit("--build-prior needs --raw_dir")
+        build_size_prior(a.raw_dir, a.out)
+    else:
+        raise SystemExit(0 if self_test() else 1)

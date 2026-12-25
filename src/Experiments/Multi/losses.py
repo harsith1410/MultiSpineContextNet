@@ -4,6 +4,7 @@ import torch.nn.functional as F
 
 NUM_CLASSES = 29
 
+
 # ---------------- Dice ----------------
 def per_class_dice(logits, target, num_classes=NUM_CLASSES, eps=1.0, soft=True):
 
@@ -56,6 +57,57 @@ class CEDiceLoss(nn.Module):
         loss_dice = dice_loss(logits, target, self.num_classes,
                               include_bg=self.include_bg)
         return loss_ce + loss_dice, loss_ce.detach(), loss_dice.detach()
+
+
+# ---------------- Deep supervision ----------------
+def downsample_target(target, size):
+    """Nearest-neighbour shrink of a label map to a decoder level's size.
+
+    Nearest, never interpolate. Averaging label INDICES is meaningless: the
+    midpoint of T5 (12) and L1 (20) is T9 (16), which is a different bone in a
+    different part of the spine.
+    """
+    if tuple(target.shape[1:]) == tuple(size):
+        return target
+    t = target.unsqueeze(1).float()
+    t = F.interpolate(t, size=size, mode="nearest")
+    return t.squeeze(1).long()
+
+
+class DeepSupervisionLoss(nn.Module):
+    """Wraps CEDiceLoss and also applies it at the 1/2 and 1/4 decoder levels.
+
+    SpineResUNet already builds the auxiliary heads when deep_supervision=True
+    and returns (out, ds2, ds3) in training mode. Gradient reaching the middle
+    of the decoder directly, rather than only through the final 1x1, is one of
+    the few changes that costs essentially nothing and reliably speeds up
+    convergence on a 3D U-Net.
+
+    Only the full-resolution term is reported as the headline loss, so the
+    numbers stay comparable with runs made before this existed.
+    """
+
+    def __init__(self, num_classes=NUM_CLASSES, include_bg=False,
+                 class_weights=None, weights=(1.0, 0.5, 0.25)):
+        super().__init__()
+        self.base = CEDiceLoss(num_classes, include_bg, class_weights)
+        self.weights = weights
+
+    def forward(self, outputs, target):
+        if not isinstance(outputs, (tuple, list)):
+            return self.base(outputs, target)
+
+        total = None
+        head_ce = head_dice = None
+        norm = 0.0
+        for w, logits in zip(self.weights, outputs):
+            tgt = downsample_target(target, logits.shape[2:])
+            loss, ce, dice = self.base(logits, tgt)
+            total = loss * w if total is None else total + loss * w
+            norm += w
+            if head_ce is None:
+                head_ce, head_dice = ce, dice
+        return total / norm, head_ce, head_dice
 
 
 # ---------------- Reporting metrics ----------------
