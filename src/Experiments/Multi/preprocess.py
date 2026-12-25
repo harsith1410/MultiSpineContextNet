@@ -7,7 +7,7 @@ from tqdm import tqdm
 import scipy.ndimage
 
 # ---------------- config ----------------
-RAW_DATA_DIR = "G:/OUR/data/raw/"
+RAW_DATA_DIR = "../../../data/raw"
 PROCESSED_DIR = "../../../data/processed"
 
 # After nib.as_closest_canonical the array axes are (LR, PA, IS).
@@ -27,7 +27,7 @@ MIN_HU, MAX_HU = -1000, 2000
 
 # Save a whole-volume copy at coarse spacing. Tiny on disk and it is what the
 # stage-1 localisation network will train on.
-SAVE_COARSE = True
+SAVE_COARSE = False
 COARSE_SPACING = 4.0
 
 SEED = 0

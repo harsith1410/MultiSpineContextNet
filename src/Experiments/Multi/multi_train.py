@@ -3,6 +3,7 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
 from multi_dataset import SpineDataset, PATCH_SHAPE
+from coarse_dataset import CoarseSpineDataset, COARSE_SHAPE
 from multi_model import SpineResUNet
 import os
 import re
@@ -19,7 +20,16 @@ BATCH_SIZE = 4          # micro-batch actually sent to the GPU
 ACCUM_STEPS = 1         # raise to 2 and drop BATCH_SIZE to 2 if you hit OOM
 LR = 0.001
 EPOCHS = 100
-BASE_FILTERS = 24       # 16 -> 5.9M params, 20 -> 9.2M, 24 -> 13.3M
+BASE_FILTERS = int(os.environ.get("BASE_FILTERS", 24))
+#   16 -> 5.9M params, 20 -> 9.2M, 24 -> 13.3M
+
+# "patch"  = the 1 mm patch dataset, six vertebrae per sample
+# "coarse" = whole spines at 4 mm, every sample contains C1 and L5
+DATASET = os.environ.get("DATASET", "patch")
+if DATASET == "coarse":
+    _DS, PATCH_SHAPE = CoarseSpineDataset, COARSE_SHAPE
+else:
+    _DS = SpineDataset
 USE_AMP = True          # mixed precision, roughly halves activation memory
 
 # ---------------- checkpointing ----------------
@@ -249,6 +259,31 @@ def load_latest(model, optimizer, scheduler, scaler):
     return start_epoch, best
 
 
+@torch.no_grad()
+def naming_accuracy(logits, target):
+    """Per-vertebra naming accuracy. Returns (hits, total).
+
+    For every label present in the ground truth, take the majority prediction
+    over that vertebra's voxels and check it matches. This is the quantity the
+    two-stage pipeline rests on, and it is NOT the same as Dice: stage B
+    replaces every boundary, so a correctly named vertebra with a poor outline
+    still counts, while a beautifully segmented vertebra with the wrong name
+    scores zero in the final output.
+    """
+    pred = logits.argmax(dim=1)
+    hits = total = 0
+    for b in range(target.shape[0]):
+        t, p = target[b], pred[b]
+        for lab in torch.unique(t):
+            lab = int(lab)
+            if lab == 0:
+                continue
+            vals, counts = torch.unique(p[t == lab], return_counts=True)
+            hits += int(int(vals[counts.argmax()]) == lab)
+            total += 1
+    return hits, total
+
+
 def save_visualization(epoch, img_tensor, mask_tensor, pred_tensor, save_dir):
 
     # Sagittal slice: fix the left-right axis so the vertebrae appear stacked
@@ -298,8 +333,10 @@ def train():
     print(f"Run '{RUN_NAME}' | local ckpt {CKPT_LOCAL} | "
           f"S3 {CKPT_S3 if _s3_enabled() else 'disabled'}")
 
-    train_ds = SpineDataset(split="train", transform=True)
-    val_ds = SpineDataset(split="val", transform=False)
+    train_ds = _DS(split="train", transform=True)
+    val_ds = _DS(split="val", transform=False)
+    print(f"--> dataset '{DATASET}' | {len(train_ds)} train samples, "
+          f"{len(val_ds)} val samples")
 
     train_loader = DataLoader(
         train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=2
@@ -362,6 +399,7 @@ def train():
         epoch_val_fg = 0
         dice_sum = torch.zeros(NUM_CLASSES, device=DEVICE)
         dice_cnt = torch.zeros(NUM_CLASSES, device=DEVICE)
+        name_hit = name_tot = 0
 
         with torch.no_grad():
             for imgs, masks in val_loader:
@@ -380,6 +418,10 @@ def train():
                 dice_sum += d * present.float()
                 dice_cnt += present.float()
 
+                h, t = naming_accuracy(preds, masks)
+                name_hit += h
+                name_tot += t
+
             vis_pred = model(fixed_img).float()
             save_visualization(epoch + 1, fixed_img, fixed_mask, vis_pred, vis_dir)
 
@@ -397,6 +439,8 @@ def train():
         print(f"  Val Loss     : {avg_val_loss:.4f}")
         print(f"  Val FG Dice  : {avg_val_fg:.4f}   <- finding the spine")
         print(f"  Val Mean Dice: {avg_val_dice:.4f}   <- vertebra labels (hard)")
+        print(f"  Val Naming   : {name_hit}/{name_tot} = "
+              f"{100 * name_hit / max(name_tot, 1):.2f}%   <- THE number")
         print("-" * 30)
 
         prev_lr = optimizer.param_groups[0]["lr"]
