@@ -211,6 +211,71 @@ def _gaussian_weight(shape, sigma_scale=0.125, device="cpu", dtype=torch.float32
     return (g / g.max()).clamp_min(0.1)
 
 
+class VolumeProbs:
+    """Lazily normalised class posteriors for one volume.
+
+    The accumulator is float16 and can be file-backed, which is what
+    ACCUM_MMAP_DIR is for. But this function used to end with
+
+        return (prob_sum.float() / wsum.float())[:, :, :D0, :H0, :W0]
+
+    and .float() materialises a float32 copy of the WHOLE accumulator in RAM,
+    plus a second temporary for the division. An 8.1 GB float16 accumulator
+    becomes 16.2 GB, and verse573 at 500 x 500 x 1731 becomes 50 GB. The
+    memmap does not help, because the copy is made on the heap either way. The
+    process is then killed by the kernel with no Python traceback, which looks
+    like a crash in whatever ran next rather than an out-of-memory.
+
+    Nothing downstream needs the whole normalised volume.
+
+      * argmax does not need normalising at all. Dividing every class by the
+        same positive per-voxel weight cannot change which class is largest.
+      * chain decoding reads one instance bounding box at a time.
+
+    So the division happens per box, on demand, and peak memory stops scaling
+    with the size of the scan.
+    """
+
+    def __init__(self, prob_sum, wsum, crop):
+        self._p = prob_sum
+        self._w = wsum
+        self._crop = tuple(int(c) for c in crop)
+        self.shape = (int(prob_sum.shape[1]),) + self._crop
+
+    def _chunk(self, budget_bytes=256e6):
+        c, _, h, w = self.shape
+        per_slice = c * h * w * 4
+        return max(1, int(budget_bytes // max(per_slice, 1)))
+
+    def argmax(self):
+        """Hard label map, computed a few slices at a time."""
+        d0, h0, w0 = self._crop
+        out = np.zeros((d0, h0, w0), np.int32)
+        step = self._chunk()
+        for d in range(0, d0, step):
+            d1 = min(d + step, d0)
+            blk = self._p[0, :, d:d1, :h0, :w0].float()
+            out[d:d1] = torch.argmax(blk, dim=0).numpy().astype(np.int32)
+            del blk
+        return out
+
+    def __getitem__(self, key):
+        """Normalised float32 posteriors for one bounding box.
+
+        chain_decode.instance_posteriors indexes as probs[(slice(None),) + sl],
+        so that is the only pattern supported on purpose. Anything else would
+        be a caller quietly asking for the whole volume again.
+        """
+        if not (isinstance(key, tuple) and len(key) == 4
+                and key[0] == slice(None)):
+            raise TypeError(
+                "VolumeProbs supports probs[(slice(None), sl0, sl1, sl2)] only")
+        _, s0, s1, s2 = key
+        p = self._p[0, :, s0, s1, s2].float()
+        w = self._w[0, 0, s0, s1, s2].float().clamp_min(1e-6)
+        return (p / w.unsqueeze(0)).numpy()
+
+
 @torch.no_grad()
 def predict_full_volume(model, volume, flip_axis=None, num_classes=NUM_CLASSES):
     """volume: (1, 1, D, H, W) on the official 1 mm grid.
@@ -274,7 +339,7 @@ def predict_full_volume(model, volume, flip_axis=None, num_classes=NUM_CLASSES):
                 wsum[sl] += g_acc
 
     assert wsum.min() > 0, "Uncovered voxels in sliding-window inference"
-    return (prob_sum.float() / wsum.float())[:, :, :D0, :H0, :W0]
+    return VolumeProbs(prob_sum, wsum, (D0, H0, W0))
 
 
 def lr_axis(axcodes):
@@ -433,15 +498,13 @@ def main():
             del vol
             scores = predict_full_volume(model, x, flip_axis=lr_axis(axcodes))
             del x
-            pred_arr = scores.argmax(dim=1)[0].numpy().astype(np.int32)
+            pred_arr = scores.argmax()
 
             preds = {"raw": pred_arr}
             if CHAIN_DECODE:
-                # numpy() on the tensor is a view, so this does not copy the
-                # probability volume, and chain_decode only ever reads one
-                # instance bounding box at a time.
-                probs = scores[0].numpy()
-                decoded, info = chain_decode(pred_arr, probs, axcodes,
+                # scores normalises one instance bounding box at a time, so
+                # peak memory here does not scale with the size of the scan.
+                decoded, info = chain_decode(pred_arr, scores, axcodes,
                                              spacing=1.0, size_prior=size_prior)
                 preds["chain"] = decoded.astype(np.int32)
                 chain_log.append([name, info["n_instances"],
