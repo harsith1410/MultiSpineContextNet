@@ -106,15 +106,35 @@ SIZE_WEIGHT = 0.5
 def _bbox(mask):
     """Bounding box slices of a boolean mask, or None if it is empty.
 
-    ndi.find_objects wants an integer label array, so calling it on a bool
-    mask raises rather than doing the obvious thing.
+    ndi.find_objects wants an integer label array, so calling it on a bool mask
+    raises rather than doing the obvious thing. np.argwhere would work but
+    allocates one int64 triple per True voxel, which on a whole spine is tens
+    of megabytes for a number we can get from three cheap reductions.
     """
-    idx = np.argwhere(mask)
-    if idx.size == 0:
-        return None
-    lo = idx.min(0)
-    hi = idx.max(0) + 1
-    return tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))
+    out = []
+    for a in range(mask.ndim):
+        axes = tuple(b for b in range(mask.ndim) if b != a)
+        idx = np.flatnonzero(mask.any(axis=axes))
+        if idx.size == 0:
+            return None
+        out.append(slice(int(idx[0]), int(idx[-1]) + 1))
+    return tuple(out)
+
+
+def _shift(sl, off):
+    """Translate bounding-box slices by an origin."""
+    return tuple(slice(s.start + o, s.stop + o) for s, o in zip(sl, off))
+
+
+def _union(a, b):
+    return tuple(slice(min(x.start, y.start), max(x.stop, y.stop))
+                 for x, y in zip(a, b))
+
+
+def _sub(outer, inner):
+    """inner expressed relative to outer."""
+    return tuple(slice(i.start - o.start, i.stop - o.start)
+                 for o, i in zip(outer, inner))
 
 
 def _is_axis_and_sign(axcodes):
@@ -132,33 +152,69 @@ def _is_axis_and_sign(axcodes):
     raise ValueError(f"No superior-inferior axis in axcodes {axcodes!r}")
 
 
+def _geom(rec, is_axis, is_sign, spacing):
+    """Fill in a component's centroid and head-to-foot extent, in mm."""
+    sl, m = rec["sl"], rec["m"]
+    idx = np.argwhere(m)
+    off = np.array([s.start for s in sl], float)
+    centre = idx.mean(0) + off
+    along = idx[:, is_axis] + off[is_axis]
+    rec["centre"] = centre
+    rec["is_pos"] = float(centre[is_axis]) * is_sign * spacing
+    rec["is_lo"] = float(along.min()) * spacing
+    rec["is_hi"] = float(along.max()) * spacing
+    rec["height"] = rec["is_hi"] - rec["is_lo"]
+    return rec
+
+
+def _merge_recs(a, b):
+    """Union of two components, kept inside the smallest box holding both."""
+    sl = _union(a["sl"], b["sl"])
+    m = np.zeros(tuple(s.stop - s.start for s in sl), bool)
+    m[_sub(sl, a["sl"])] |= a["m"]
+    m[_sub(sl, b["sl"])] |= b["m"]
+    return {"sl": sl, "m": m, "size": int(m.sum()), "src": a["src"]}
+
+
 def find_instances(pred, is_axis, is_sign, spacing=1.0,
                    min_abs=MIN_ABS_VOX, min_rel=MIN_REL_FRAC,
                    merge_sep_mm=MERGE_SEP_MM, split_ratio=SPLIT_RATIO,
                    allow_split=True):
     """Turn a predicted label map into an ordered list of vertebra instances.
 
-    Returns (inst, order) where inst is an int32 array the same shape as pred
-    holding 1..N, and order is the list of instance ids sorted head to foot.
-    Instance ids are assigned in head-to-foot order, so order is simply
-    [1, 2, ..., N], but it is returned explicitly so callers never have to
-    rely on that.
+    Returns (inst, meta) where inst is a uint8 array the same shape as pred
+    holding 1..N in head-to-foot order, and meta describes each instance.
+
+    Every component is stored as a bounding box plus a local boolean mask, not
+    as a full-volume mask. On verse573, which is 500 x 500 x 1731, a
+    full-volume boolean is 433 MB, so holding one per vertebra would want
+    about 10 GB for a single case. A vertebra's own box is a few hundred
+    kilobytes.
     """
-    vert_labels = [c for c in np.unique(pred) if c > 0 and int(c) not in SACRAL]
-    inst = np.zeros(pred.shape, np.int32)
+    inst = np.zeros(pred.shape, np.uint8)
+
+    vert_labels = [int(c) for c in np.unique(pred)
+                   if c > 0 and int(c) not in SACRAL]
 
     raw = []
     for c in vert_labels:
-        m = pred == c
-        lab, n = ndi.label(m)
+        m_full = pred == c
+        box = _bbox(m_full)
+        if box is None:
+            continue
+        m_box = m_full[box]
+        del m_full
+        lab, n = ndi.label(m_box)
         if n == 0:
             continue
-        sizes = ndi.sum_labels(m, lab, index=np.arange(1, n + 1))
+        sizes = ndi.sum_labels(m_box, lab, index=np.arange(1, n + 1))
         for k in range(1, n + 1):
             if sizes[k - 1] < min_abs:
                 continue
-            raw.append({"mask": (lab == k), "size": int(sizes[k - 1]),
-                        "src": int(c)})
+            piece = lab == k
+            sl = _shift(_bbox(piece), [s.start for s in box])
+            loc = piece[_bbox(piece)]
+            raw.append({"sl": sl, "m": loc, "size": int(sizes[k - 1]), "src": c})
 
     if not raw:
         return inst, []
@@ -170,12 +226,7 @@ def find_instances(pred, is_axis, is_sign, spacing=1.0,
         return inst, []
 
     for r in raw:
-        idx = np.argwhere(r["mask"])
-        r["centre"] = idx.mean(0)
-        r["is_pos"] = float(r["centre"][is_axis]) * is_sign * spacing
-        r["is_lo"] = float(idx[:, is_axis].min()) * spacing
-        r["is_hi"] = float(idx[:, is_axis].max()) * spacing
-        r["height"] = r["is_hi"] - r["is_lo"]
+        _geom(r, is_axis, is_sign, spacing)
 
     # Head to foot. is_pos already carries the sign, so larger is more superior.
     raw.sort(key=lambda r: -r["is_pos"])
@@ -187,15 +238,8 @@ def find_instances(pred, is_axis, is_sign, spacing=1.0,
             merged = False
             for i in range(len(raw) - 1):
                 if abs(raw[i]["is_pos"] - raw[i + 1]["is_pos"]) < merge_sep_mm:
-                    a, b = raw[i], raw[i + 1]
-                    a["mask"] = a["mask"] | b["mask"]
-                    a["size"] += b["size"]
-                    idx = np.argwhere(a["mask"])
-                    a["centre"] = idx.mean(0)
-                    a["is_pos"] = float(a["centre"][is_axis]) * is_sign * spacing
-                    a["is_lo"] = float(idx[:, is_axis].min()) * spacing
-                    a["is_hi"] = float(idx[:, is_axis].max()) * spacing
-                    a["height"] = a["is_hi"] - a["is_lo"]
+                    raw[i] = _geom(_merge_recs(raw[i], raw[i + 1]),
+                                   is_axis, is_sign, spacing)
                     del raw[i + 1]
                     merged = True
                     break
@@ -205,44 +249,43 @@ def find_instances(pred, is_axis, is_sign, spacing=1.0,
     # gives two adjacent bones the same name they arrive here as one blob, the
     # chain comes out one short and everything below it shifts.
     if allow_split and len(raw) >= 3:
-        heights = np.array([r["height"] for r in raw], float)
-        med_h = float(np.median(heights))
+        med_h = float(np.median([r["height"] for r in raw]))
         if med_h > 0:
             out = []
             for r in raw:
                 if r["height"] <= split_ratio * med_h:
                     out.append(r)
                     continue
-                k = int(round(r["height"] / med_h))
-                k = max(2, min(k, 4))
-                lo = r["is_lo"] / spacing
-                hi = r["is_hi"] / spacing
-                edges = np.linspace(lo, hi, k + 1)
-                coords = np.arange(r["mask"].shape[is_axis], dtype=float)
+                k = max(2, min(int(round(r["height"] / med_h)), 4))
+                lo = r["sl"][is_axis].start
+                n_ax = r["m"].shape[is_axis]
+                edges = np.linspace(0, n_ax, k + 1)
+                coords = np.arange(n_ax, dtype=float)
                 for j in range(k):
-                    sel = (coords >= edges[j]) & (coords <= edges[j + 1])
-                    shape = [1, 1, 1]
+                    sel = (coords >= edges[j]) & (coords < max(edges[j + 1],
+                                                               edges[j] + 1))
+                    shape = [1] * r["m"].ndim
                     shape[is_axis] = -1
-                    band = sel.reshape(shape)
-                    piece = r["mask"] & band
+                    piece = r["m"] & sel.reshape(shape)
                     if piece.sum() < max(min_abs, min_rel * med):
                         continue
-                    idx = np.argwhere(piece)
-                    out.append({
-                        "mask": piece, "size": int(piece.sum()), "src": r["src"],
-                        "centre": idx.mean(0),
-                        "is_pos": float(idx.mean(0)[is_axis]) * is_sign * spacing,
-                        "is_lo": float(idx[:, is_axis].min()) * spacing,
-                        "is_hi": float(idx[:, is_axis].max()) * spacing,
-                        "height": float(idx[:, is_axis].max() - idx[:, is_axis].min()) * spacing,
-                    })
-            raw = sorted(out, key=lambda r: -r["is_pos"])
+                    sub = _bbox(piece)
+                    out.append(_geom({"sl": _shift(sub, [s.start for s in r["sl"]]),
+                                      "m": piece[sub], "size": int(piece.sum()),
+                                      "src": r["src"]},
+                                     is_axis, is_sign, spacing))
+            if out:
+                raw = sorted(out, key=lambda r: -r["is_pos"])
+
+    if len(raw) > 255:
+        raw = raw[:255]
 
     for i, r in enumerate(raw, start=1):
-        inst[r["mask"]] = i
+        view = inst[r["sl"]]
+        view[r["m"]] = i
 
     meta = [{"id": i, "size": r["size"], "src": r["src"], "centre": r["centre"],
-             "is_pos": r["is_pos"], "height": r["height"]}
+             "is_pos": r["is_pos"], "height": r["height"], "sl": r["sl"]}
             for i, r in enumerate(raw, start=1)]
     return inst, meta
 
@@ -424,13 +467,19 @@ def decode_chain(emis, is_pos=None, meta=None, geom_weight=GEOM_WEIGHT):
 
 # ============================================================ relabelling
 def relabel(pred, inst, labels, spacing=1.0, fill_max_mm=FILL_MAX_MM,
-            drop_sacral=True):
+            drop_sacral=True, max_fill_components=200):
     """Build the final label map from the decoded assignment.
 
     Voxels that belonged to a dropped fragment are given the nearest decoded
     instance's label, but only within fill_max_mm. Everything else, including
     anything the model called sacrum or coccyx, becomes background. That is
     what removes the 2.64 spurious labels a case.
+
+    The nearest-label search runs per leftover fragment inside that fragment's
+    own box grown by fill_max_mm, not over the whole spine. A distance
+    transform that returns indices allocates three int32 volumes, so doing it
+    once over a 250 x 250 x 1700 spine would cost well over a gigabyte for a
+    few thousand stray voxels.
     """
     out = np.zeros(pred.shape, np.uint8)
     if not labels:
@@ -450,17 +499,28 @@ def relabel(pred, inst, labels, spacing=1.0, fill_max_mm=FILL_MAX_MM,
     if not leftover.any():
         return out
 
-    sl = _bbox((out > 0) | leftover)
-    if sl is None:
+    margin = int(np.ceil(fill_max_mm / max(spacing, 1e-6))) + 1
+    lab, n = ndi.label(leftover)
+    if n == 0 or n > max_fill_components:
         return out
-    sub_out = out[sl]
-    sub_left = leftover[sl]
-    dist, ind = ndi.distance_transform_edt(sub_out == 0, sampling=spacing,
-                                           return_indices=True)
-    take = sub_left & (dist <= fill_max_mm)
-    if take.any():
-        sub_out[take] = sub_out[tuple(ind)][take]
-        out[sl] = sub_out
+
+    shape = np.array(out.shape)
+    for sl in ndi.find_objects(lab):
+        if sl is None:
+            continue
+        grown = tuple(slice(max(0, s.start - margin), min(int(d), s.stop + margin))
+                      for s, d in zip(sl, shape))
+        sub_out = out[grown]
+        if not (sub_out > 0).any():
+            continue
+        sub_left = leftover[grown]
+        dist, ind = ndi.distance_transform_edt(sub_out == 0, sampling=spacing,
+                                               return_indices=True)
+        take = sub_left & (dist <= fill_max_mm)
+        if take.any():
+            sub_out[take] = sub_out[tuple(ind)][take]
+            out[grown] = sub_out
+
     return out
 
 
