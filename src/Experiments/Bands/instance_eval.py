@@ -301,6 +301,7 @@ def score_instances(inst, n_inst, gt_labels, min_vox=MIN_VOX, exclude=EXCLUDE,
     dices, best_of = [], {}
     missed = 0
     split_gt = 0
+    per_gt = {}          # g -> (dice, best instance id, was_split)
     for g in present:
         gm = gt == g
         vol = int(gm.sum())
@@ -310,19 +311,32 @@ def score_instances(inst, n_inst, gt_labels, min_vox=MIN_VOX, exclude=EXCLUDE,
             missed += 1
             dices.append(0.0)
             continue
-        if int((counts[ok] >= split_frac * vol).sum()) > 1:
+        was_split = int((counts[ok] >= split_frac * vol).sum()) > 1
+        if was_split:
             split_gt += 1
         b = int(ids[ok][counts[ok].argmax()])
         inter = int((inst == b)[gm].sum())
-        dices.append(2.0 * inter / (int((inst == b).sum()) + int(gm.sum())))
+        d = 2.0 * inter / (int((inst == b).sum()) + int(gm.sum()))
+        dices.append(d)
         best_of.setdefault(b, []).append(g)
+        per_gt[g] = (d, b, was_split)
 
     merged = sum(len(v) - 1 for v in best_of.values() if len(v) > 1)
+    # Measured, not inferred. A vertebra is clean when it owns its instance
+    # alone and no second instance holds a real share of it. Inferring this
+    # from the aggregate needs an assumption about what a merged vertebra
+    # scores, and that assumption was wrong: a merged pair scores about
+    # 0.667 each, not 0.05, because BOTH map to the same oversized instance.
+    bad = {g for v in best_of.values() if len(v) > 1 for g in v}
+    clean = [d for g, (d, b, sp) in per_gt.items() if g not in bad and not sp]
     return {
         "n_gt": len(present), "n_inst": n_inst,
         "dice": float(np.mean(dices)), "missed": missed, "merged": merged,
         "split_gt": split_gt,
         "surplus": max(0, n_inst - len(best_of)),
+        "clean_sum": float(np.sum(clean)), "clean_n": len(clean),
+        "merged_sum": float(np.sum([per_gt[g][0] for g in bad if g in per_gt])),
+        "merged_n": len(bad),
     }
 
 
@@ -474,6 +488,11 @@ def main():
                 "merged": 100 * sum(r["merged"] for r in rs) / n_gt,
                 "split": 100 * sum(r["split_gt"] for r in rs) / n_gt,
                 "surplus": sum(r["surplus"] for r in rs),
+                "clean_d": (sum(r["clean_sum"] for r in rs) /
+                            max(sum(r["clean_n"] for r in rs), 1)),
+                "clean_pc": 100 * sum(r["clean_n"] for r in rs) / n_gt,
+                "mrg_d": (sum(r["merged_sum"] for r in rs) /
+                          max(sum(r["merged_n"] for r in rs), 1)),
                 "inst": float(np.mean([r["n_inst"] for r in rs])),
                 "gt": float(np.mean([r["n_gt"] for r in rs])),
                 "n_gt": n_gt, "n": len(rs)}
@@ -487,12 +506,12 @@ def main():
     print(f"INSTANCE QUALITY, naming removed   {first['n']} patches, "
           f"{first['n_gt']} vertebrae")
     print("=" * 82)
-    print(f"{'config':<32}{'Dice':>8}{'merged':>8}{'split':>8}{'missed':>8}"
-          f"{'surplus':>9}{'inst/gt':>13}")
+    print(f"{'config':<32}{'Dice':>8}{'clean':>8}{'clean%':>8}{'mrgDice':>9}"
+          f"{'merged':>8}{'split':>7}{'inst/gt':>13}")
     print("-" * 82)
     for k, v in table.items():
-        print(f"{k:<32}{v['dice']:>8.4f}{v['merged']:>7.1f}%{v['split']:>7.1f}%"
-              f"{v['missed']:>7.1f}%{v['surplus']:>9d}"
+        print(f"{k:<32}{v['dice']:>8.4f}{v['clean_d']:>8.4f}{v['clean_pc']:>7.1f}%"
+              f"{v['mrg_d']:>9.4f}{v['merged']:>7.1f}%{v['split']:>6.1f}%"
               f"{v['inst']:>7.2f}/{v['gt']:<5.2f}")
     print("-" * 82)
 
@@ -511,12 +530,12 @@ def main():
     print(f"    merged {best['merged']:.1f}%   split {best['split']:.1f}%   "
           f"missed {best['missed']:.1f}%")
 
-    broken = best["merged"] + best["missed"]
-    if broken < 100:
-        clean = (best["dice"] - (broken / 100) * 0.05) / (1 - broken / 100)
-        print(f"\n  implied Dice of non-merged instances: {clean:.3f}")
-    print(f"  broken (merged + missed): {broken:.1f}%, and 3.5% is what "
-          f"0.90 overall needs")
+    print(f"\n  MEASURED Dice of clean instances: {best['clean_d']:.4f}  "
+          f"over {best['clean_pc']:.1f}% of vertebrae")
+    print(f"  measured Dice of merged ones:     {best['mrg_d']:.4f}")
+    print(f"\n  This is the ceiling. Perfect separation of everything else")
+    print(f"  would score {best['clean_d']:.4f}, no higher, because that is what the")
+    print(f"  segmenter achieves where separation already works.")
     print()
     print("  reference, 29-class model on the test set:")
     print("    0.8751 over everything, 0.9274 median, 0.9383 on its clean cases")
@@ -525,15 +544,17 @@ def main():
     if best["dice"] >= 0.90:
         print("  ABOVE 0.90. Fix this config in the combine script and build")
         print("  the namer behind it.")
+    elif best["clean_d"] < 0.915:
+        print("  The ceiling is the segmenter, not the separation. Even perfect")
+        print(f"  instances cap at {best['clean_d']:.3f}, so no further post-processing")
+        print("  reaches 0.90. Retraining is the only thing that moves this.")
     elif best["merged"] <= 3.0 and best["split"] <= 3.0:
-        print("  BELOW 0.90 but seeding is no longer the bottleneck. The gap")
-        print("  is boundary quality, which post-processing cannot reach.")
-        print("  Retraining at radius 3 is what moves it.")
-    elif best["split"] > best["merged"]:
-        print("  Splits now dominate. Raise h, which absorbs shallow peaks.")
+        print("  Separation is no longer the bottleneck but Dice is still short.")
+        print("  The gap is boundary quality. Retraining at radius 3 moves it.")
     else:
-        print("  Merges still dominate. Lower h, or lower core_band_max so the")
-        print("  interior is carved harder before the distance transform.")
+        print(f"  Headroom exists: clean instances are at {best['clean_d']:.3f} and")
+        print(f"  {100 - best['clean_pc']:.1f}% of vertebrae are not clean. Separation work")
+        print("  is still worth doing.")
 
 
 if __name__ == "__main__":
