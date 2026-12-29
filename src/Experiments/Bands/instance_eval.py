@@ -175,6 +175,56 @@ def seeds_hmax(probs, fg, core_band_max=0.30, h=2.5, min_seed=MIN_VOX // 4,
     return lut[m], int(keep.size)
 
 
+
+def seeds_profile(probs, fg, prom=0.08, smooth=3, union_t=None, is_axis=2,
+                  min_seed=MIN_VOX // 4):
+    """Cut planes from the 1-D band profile along the head-to-foot axis.
+
+    Why this and not h-maxima. A column of stacked vertebrae has NO axial
+    structure in its distance transform. The distance to the nearest surface
+    is set by how wide the column is, not where you are along it, so the
+    transform is flat at the cross-sectional radius and h-maxima returns one
+    marker for the whole column. Measured: flat at 10 for a 20-voxel-wide
+    column, 1 marker for 6 vertebrae at every h.
+
+    The band profile is not flat. Average P(band) over the foreground of each
+    IS slice and the joints appear as peaks. This is robust to exactly the
+    failure that defeats erosion, because a hole affects a small patch of one
+    interface while the mean over the whole cross-section stays elevated.
+
+    The cut planes only need to SEPARATE the cores. Watershed then places the
+    real boundary using the band probability, so a flat cut is fine even
+    though endplates are tilted.
+    """
+    band = probs[BAND]
+    axes = tuple(i for i in range(3) if i != is_axis)
+    denom = np.maximum(fg.sum(axis=axes), 1)
+    prof = (band * fg).sum(axis=axes) / denom
+    if smooth and smooth > 1:
+        prof = ndi.uniform_filter1d(prof.astype(np.float32), int(smooth))
+
+    core = fg.copy()
+    cut = prof >= prom
+    if cut.all():
+        return np.zeros(fg.shape, np.int32), 0
+    idx = [slice(None)] * 3
+    idx[is_axis] = cut
+    core[tuple(idx)] = False
+    if union_t is not None:
+        core &= band <= union_t
+
+    m, n = ndi.label(core)
+    if n == 0:
+        return m.astype(np.int32), 0
+    sizes = ndi.sum_labels(core, m, index=np.arange(1, n + 1))
+    keep = np.flatnonzero(sizes >= max(min_seed, 1)) + 1
+    if keep.size == 0:
+        return np.zeros(fg.shape, np.int32), 0
+    lut = np.zeros(n + 1, np.int32)
+    lut[keep] = np.arange(1, keep.size + 1)
+    return lut[m], int(keep.size)
+
+
 # --------------------------------------------------------------- instances
 
 def instances_from_3class(pred3, min_vox=MIN_VOX):
@@ -187,6 +237,7 @@ def instances_from_probs(probs, mode="watershed", seeding="erode",
                          band_thresh=0.30, seed_thresh=0.60,
                          seed_band_max=0.20, seed_erode=1,
                          core_band_max=0.30, h=2.5, compactness=0.0,
+                         prom=0.08, smooth=3, union_t=None, is_axis=2,
                          min_vox=MIN_VOX, dt_cache=None):
     """probs: (3, D, H, W) softmax over [background, vertebra, band]."""
     probs = np.asarray(probs, dtype=np.float32)
@@ -210,6 +261,8 @@ def instances_from_probs(probs, mode="watershed", seeding="erode",
                                  seed_erode)
     elif seeding == "hmax":
         markers, n = seeds_hmax(probs, fg, core_band_max, h, dt_cache=dt_cache)
+    elif seeding == "profile":
+        markers, n = seeds_profile(probs, fg, prom, smooth, union_t, is_axis)
     else:
         raise ValueError(f"unknown seeding {seeding!r}")
 
@@ -225,11 +278,18 @@ def instances_from_probs(probs, mode="watershed", seeding="erode",
 
 # ----------------------------------------------------------------- scoring
 
-def score_instances(inst, n_inst, gt_labels, min_vox=MIN_VOX, exclude=EXCLUDE):
+SPLIT_FRAC = 0.20   # a second instance must cover this much of a vertebra
+
+
+def score_instances(inst, n_inst, gt_labels, min_vox=MIN_VOX, exclude=EXCLUDE,
+                    split_frac=SPLIT_FRAC):
     """Match predicted instances to ground-truth vertebrae and score the pairs.
 
-    split_gt counts ground-truth vertebrae covered by more than one sizeable
-    instance, which is the failure the surplus column only hinted at.
+    split_gt counts ground-truth vertebrae covered by more than one instance
+    holding at least split_frac of that vertebra. The first version of this
+    used an absolute 100 voxels, which is 0.3 percent of a vertebra, so a
+    sliver from a neighbour counted as a split and the column read 75
+    percent. A fraction is the honest measure.
     """
     gt = np.asarray(gt_labels).astype(np.int32)
     present = [int(c) for c in np.unique(gt)
@@ -243,13 +303,14 @@ def score_instances(inst, n_inst, gt_labels, min_vox=MIN_VOX, exclude=EXCLUDE):
     split_gt = 0
     for g in present:
         gm = gt == g
+        vol = int(gm.sum())
         ids, counts = np.unique(inst[gm], return_counts=True)
         ok = ids > 0
         if not ok.any():
             missed += 1
             dices.append(0.0)
             continue
-        if int((counts[ok] >= min_vox).sum()) > 1:
+        if int((counts[ok] >= split_frac * vol).sum()) > 1:
             split_gt += 1
         b = int(ids[ok][counts[ok].argmax()])
         inter = int((inst == b)[gm].sum())
@@ -276,22 +337,28 @@ def score_patch(pred3, gt_labels, min_vox=MIN_VOX, exclude=EXCLUDE):
 def build_grid(seeding=None, full=False):
     g = [
         {"mode": "argmax"},
-        {"mode": "thresh", "band_thresh": 0.20},
-        # the best from the previous run, carried forward as the thing to beat
+        # the best of the previous run, carried forward as the thing to beat
         {"mode": "watershed", "seeding": "erode", "seed_thresh": 0.60,
          "seed_erode": 1},
-        {"mode": "watershed", "seeding": "erode", "seed_thresh": 0.60,
-         "seed_erode": 2},
     ]
-    hs = (1.0, 1.5, 2.5, 4.0, 6.0, 8.0) if full else (1.5, 2.5, 4.0, 6.0)
-    g += [{"mode": "watershed", "seeding": "hmax", "core_band_max": 0.30,
-           "h": h} for h in hs]
-    g += [{"mode": "watershed", "seeding": "hmax", "core_band_max": 0.50,
-           "h": h} for h in ((1.5, 2.5, 4.0) if full else (2.5,))]
+    proms = (0.03, 0.04, 0.06, 0.08, 0.12, 0.18, 0.25) if full else \
+            (0.04, 0.06, 0.08, 0.12, 0.18)
+    g += [{"mode": "watershed", "seeding": "profile", "prom": p} for p in proms]
+    # band cuts AND profile cuts. The band handles tilted endplates where it
+    # is confident, the profile handles the joints where it has a hole.
+    g += [{"mode": "watershed", "seeding": "profile", "prom": p,
+           "union_t": 0.20} for p in ((0.06, 0.08, 0.12) if full else (0.08,))]
     # compactness pulls the cut toward the geometric midplane where the band
-    # has nothing to say. Free to try, one config unless --full.
-    g += [{"mode": "watershed", "seeding": "hmax", "core_band_max": 0.30,
-           "h": 2.5, "compactness": c} for c in ((0.01, 0.05) if full else (0.02,))]
+    # has nothing to say.
+    g += [{"mode": "watershed", "seeding": "profile", "prom": 0.08,
+           "compactness": c} for c in ((0.01, 0.05) if full else (0.02,))]
+    if full:
+        # h-maxima is kept only so the failure stays on the record. The
+        # distance transform of a column is flat along its axis, so this
+        # returns one marker for many vertebrae. Measured 3.21 instances
+        # against 8.62 vertebrae, 66.8 percent merged.
+        g += [{"mode": "watershed", "seeding": "hmax", "h": h}
+              for h in (2.5, 6.0)]
     if seeding:
         g = [c for c in g if c.get("seeding", c["mode"]) in seeding
              or c["mode"] in seeding]
@@ -307,7 +374,12 @@ def describe(cfg):
     if s == "erode":
         return (f"ws/erode  seed={cfg.get('seed_thresh', 0.6):.2f} "
                 f"e={cfg.get('seed_erode', 1)}")
-    tag = f"ws/hmax  core={cfg.get('core_band_max', 0.3):.2f} h={cfg.get('h', 2.5):.1f}"
+    if s == "hmax":
+        tag = f"ws/hmax  h={cfg.get('h', 2.5):.1f}"
+    else:
+        tag = f"ws/profile  prom={cfg.get('prom', 0.08):.2f}"
+        if cfg.get("union_t") is not None:
+            tag += f" +band<={cfg['union_t']:.2f}"
     if cfg.get("compactness"):
         tag += f" C={cfg['compactness']}"
     return tag
@@ -349,7 +421,7 @@ def main():
     ap.add_argument("--split", default="val")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seeding", nargs="*", default=None,
-                    choices=["argmax", "thresh", "erode", "hmax"],
+                    choices=["argmax", "thresh", "erode", "hmax", "profile"],
                     help="restrict the sweep")
     ap.add_argument("--full", action="store_true", help="the wide grid")
     a = ap.parse_args()
