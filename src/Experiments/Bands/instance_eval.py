@@ -1,4 +1,4 @@
-"""Boundary quality with naming removed, and a sweep over how the band is read.
+"""Boundary quality with naming removed, sweeping how instances are formed.
 
 WHY THIS EXISTS
 ---------------
@@ -6,58 +6,56 @@ The go-or-no-go for the 3-class segmenter is "did boundary quality improve",
 and the old way of measuring that was the Dice of correctly NAMED vertebrae.
 A 3-class model produces no names, so that number no longer exists.
 
-This is the replacement. Delete the band, take connected components, match each
-predicted instance to the ground-truth vertebra it overlaps most, and compute
-Dice on that pair. No naming anywhere, so the number is purely about where the
-model put the boundaries.
+This is the replacement. Match each predicted instance to the ground-truth
+vertebra it overlaps most and compute Dice on that pair. No naming anywhere,
+so the number is purely about where the model put the boundaries.
 
-WHAT CHANGED, AND WHY
+WHAT THE SWEEP IS FOR
 ---------------------
-The first run of this script scored 0.8099 with 13.0 percent of vertebrae
-merged into a neighbour, against a ground-truth-band floor of 0.050 merges per
-patch. Working backwards from those numbers the non-merged instances are at
-0.930, which is already where they need to be. Every missing point is a merge.
+Run 1, argmax only:          0.8099   13.0% merged
+Run 2, adding thresh and watershed:
+    thresh t=0.20            0.8143   12.3% merged
+    watershed erode=1        0.8484    5.1% merged, but surplus 169 -> 321
 
-A merge is a hole in the predicted band. Band Dice of 0.73 is an average and
-an average hides holes, so the interfaces that fail are the tightly packed
-mid-thoracic levels where the gap is under a millimetre.
+Two findings came out of that.
 
-The old code took the argmax and threw the probabilities away, which is the
-most fragile possible way to read a band. It cuts only where P(band) beats both
-other classes, so an interface where the band reached 0.35 and lost is left
-wide open. Three readings are now available:
+Lowering the band threshold barely moved anything, so the holes in the band
+are real gaps rather than near-misses that argmax lost by a nose. There is
+nothing for a threshold to recover.
 
-    argmax      the original. Kept so the 0.8099 baseline reproduces.
-    thresh      cut wherever P(band) > t, for t well below 0.5.
-    watershed   flood from confident vertebra interiors using P(band) as the
-                elevation map. Basins meet at the ridge of band probability
-                whether or not that ridge crosses any threshold, so holes
-                stop mattering.
+Watershed with erosion halved the merges but created splits, because a single
+global erosion count is wrong in both directions at once. Too little and the
+seed bridges through a hole, giving one marker for two vertebrae. Too much and
+a vertebra's seed breaks into a body plus crumbs, each of which claims a basin.
 
-Everything else is held fixed between the readings. The foreground is always
-"argmax is not background", exactly as before, so the only variable is where
-the cut is made.
+The deciding observation is that EVERY growing method returns exactly one
+region per marker. Euclidean Voronoi, geodesic Voronoi, Dijkstra, fast
+marching and watershed all place the boundary BETWEEN seeds and none of them
+can manufacture a boundary that was never seeded. So merges and splits are
+both seeding failures, and the growing method is not the lever.
+
+Hence this version sweeps SEEDING, with the growing method held fixed.
+
+    erode   threshold on P(vertebra), then N binary erosions. What you ran.
+    hmax    distance transform of the band-free interior, then h-maxima.
+            Each vertebra is roughly convex so its distance transform has
+            one dominant peak at its centre. h sets how deep a valley must
+            be for two peaks to count as separate objects, which scales
+            with the object instead of being a fixed voxel count. A crumb
+            has a shallow peak and is absorbed. A real neighbour has a deep
+            valley and survives.
 
 THE TARGET
 ----------
 Non-merged instances sit at 0.930. To reach 0.90 overall the broken rate has
-to fall from 13.6 percent to about 3.5 percent:
-
-    (1 - f) * 0.930 + f * 0.05 = 0.90   ->   f = 0.034
-
-So read the merge column before the Dice column.
+to fall to about 3.5 percent, so read the merged and split columns before the
+Dice column.
 
 USAGE
 -----
-    # the sweep, which is the point of this version
     python instance_eval.py --ckpt models/best_model_band_b16.pth --limit 200
-
-    # one reading only, when you already know which you want
-    python instance_eval.py --ckpt ... --modes argmax
-    python instance_eval.py --ckpt ... --modes watershed --limit 400
-
-    # the full grid, slower
-    python instance_eval.py --ckpt ... --full --limit 200
+    python instance_eval.py --ckpt ... --limit 200 --full
+    python instance_eval.py --ckpt ... --seeding hmax
 """
 
 import argparse
@@ -72,44 +70,34 @@ from multi_model import SpineResUNet
 
 try:
     from skimage.segmentation import watershed as _watershed
-    HAVE_WATERSHED = True
+    from skimage.morphology import h_maxima as _h_maxima
+    HAVE_SKIMAGE = True
 except ImportError:
-    HAVE_WATERSHED = False
+    HAVE_SKIMAGE = False
 
 BG, VERT, BAND = 0, 1, 2
 EXCLUDE = {26, 27}
 MIN_VOX = 100
 
-# Defaults for the two new readings. The sweep exists because these are guesses.
-BAND_THRESH = 0.30
-SEED_THRESH = 0.60
-SEED_BAND_MAX = 0.20
-SEED_ERODE = 1
 
-
-# ------------------------------------------------------------- instances
+# ----------------------------------------------------------------- growing
 
 def _components_and_giveback(cores, fg, min_vox=MIN_VOX):
     """Components on a cut mask, small ones dropped, cut voxels handed back.
 
-    Dilating each core back into the band is not cosmetic. Without it you
-    discard a two or three voxel shell around every vertebra, which is pure
-    lost Dice for nothing.
+    Handing the band back is not cosmetic. Without it you discard a two or
+    three voxel shell around every vertebra, which is pure lost Dice.
     """
     lab, n = ndi.label(cores)
     if n == 0:
         return np.zeros(cores.shape, np.int32), 0
-
     sizes = ndi.sum_labels(cores, lab, index=np.arange(1, n + 1))
     keep = np.flatnonzero(sizes >= min_vox) + 1
     if keep.size == 0:
         return np.zeros(cores.shape, np.int32), 0
-
     lut = np.zeros(n + 1, np.int32)
     lut[keep] = np.arange(1, keep.size + 1)
     inst = lut[lab]
-
-    # hand the band back to whichever core is nearest
     todo = fg & (inst == 0)
     if todo.any() and (inst > 0).any():
         _, ind = ndi.distance_transform_edt(inst == 0, return_indices=True)
@@ -117,15 +105,89 @@ def _components_and_giveback(cores, fg, min_vox=MIN_VOX):
     return inst, int(keep.size)
 
 
+def _prune_and_giveback(inst, fg, min_vox=MIN_VOX):
+    """Drop undersized regions from an already-grown labelling, give them away."""
+    if inst.max() == 0:
+        return inst, 0
+    counts = np.bincount(inst.ravel())
+    counts[0] = 0
+    keep = np.flatnonzero(counts >= min_vox)
+    if keep.size == 0:
+        return np.zeros(inst.shape, np.int32), 0
+    lut = np.zeros(counts.size, np.int32)
+    lut[keep] = np.arange(1, keep.size + 1)
+    inst = lut[inst]
+    todo = fg & (inst == 0)
+    if todo.any() and (inst > 0).any():
+        _, ind = ndi.distance_transform_edt(inst == 0, return_indices=True)
+        inst[todo] = inst[tuple(ind)][todo]
+    return inst, int(keep.size)
+
+
+# ----------------------------------------------------------------- seeding
+
+def seeds_erode(probs, fg, seed_thresh=0.60, seed_band_max=0.20, seed_erode=1,
+                min_seed=MIN_VOX // 4):
+    """Threshold P(vertebra), exclude anything bandish, erode N times."""
+    s = fg & (probs[VERT] >= seed_thresh) & (probs[BAND] <= seed_band_max)
+    for _ in range(int(seed_erode)):
+        s = ndi.binary_erosion(s)
+    m, n = ndi.label(s)
+    if n == 0:
+        return m, 0
+    sizes = ndi.sum_labels(s, m, index=np.arange(1, n + 1))
+    keep = np.flatnonzero(sizes >= max(min_seed, 1)) + 1
+    if keep.size == 0:
+        return np.zeros_like(m), 0
+    lut = np.zeros(n + 1, np.int32)
+    lut[keep] = np.arange(1, keep.size + 1)
+    return lut[m], int(keep.size)
+
+
+def seeds_hmax(probs, fg, core_band_max=0.30, h=2.5, min_seed=MIN_VOX // 4,
+               dt_cache=None):
+    """h-maxima of the distance transform of the band-free interior.
+
+    dt_cache keyed on core_band_max, because the distance transform is the
+    expensive part and is shared by every h value in the sweep.
+    """
+    key = round(float(core_band_max), 4)
+    if dt_cache is not None and key in dt_cache:
+        core, dt = dt_cache[key]
+    else:
+        core = fg & (probs[BAND] <= core_band_max)
+        dt = ndi.distance_transform_edt(core).astype(np.float32)
+        if dt_cache is not None:
+            dt_cache[key] = (core, dt)
+
+    if not core.any():
+        return np.zeros(fg.shape, np.int32), 0
+    peaks = _h_maxima(dt, float(h)) & core
+    m, n = ndi.label(peaks)
+    if n == 0:
+        return m.astype(np.int32), 0
+    sizes = ndi.sum_labels(peaks, m, index=np.arange(1, n + 1))
+    keep = np.flatnonzero(sizes >= max(min_seed // 8, 1)) + 1
+    if keep.size == 0:
+        return np.zeros(fg.shape, np.int32), 0
+    lut = np.zeros(n + 1, np.int32)
+    lut[keep] = np.arange(1, keep.size + 1)
+    return lut[m], int(keep.size)
+
+
+# --------------------------------------------------------------- instances
+
 def instances_from_3class(pred3, min_vox=MIN_VOX):
     """The original reading, kept verbatim so the baseline reproduces."""
     pred3 = np.asarray(pred3)
     return _components_and_giveback(pred3 == VERT, pred3 > BG, min_vox)
 
 
-def instances_from_probs(probs, mode="argmax", band_thresh=BAND_THRESH,
-                         seed_thresh=SEED_THRESH, seed_band_max=SEED_BAND_MAX,
-                         seed_erode=SEED_ERODE, min_vox=MIN_VOX):
+def instances_from_probs(probs, mode="watershed", seeding="erode",
+                         band_thresh=0.30, seed_thresh=0.60,
+                         seed_band_max=0.20, seed_erode=1,
+                         core_band_max=0.30, h=2.5, compactness=0.0,
+                         min_vox=MIN_VOX, dt_cache=None):
     """probs: (3, D, H, W) softmax over [background, vertebra, band]."""
     probs = np.asarray(probs, dtype=np.float32)
     pred3 = probs.argmax(0)
@@ -135,60 +197,40 @@ def instances_from_probs(probs, mode="argmax", band_thresh=BAND_THRESH,
 
     if mode == "argmax":
         return _components_and_giveback(pred3 == VERT, fg, min_vox)
-
     if mode == "thresh":
         return _components_and_giveback(fg & (probs[BAND] <= band_thresh),
                                         fg, min_vox)
+    if mode != "watershed":
+        raise ValueError(f"unknown mode {mode!r}")
+    if not HAVE_SKIMAGE:
+        raise SystemExit("needs scikit-image: pip install scikit-image")
 
-    if mode == "watershed":
-        if not HAVE_WATERSHED:
-            raise SystemExit("watershed needs scikit-image: pip install scikit-image")
-        seeds = fg & (probs[VERT] >= seed_thresh) & (probs[BAND] <= seed_band_max)
-        for _ in range(int(seed_erode)):
-            seeds = ndi.binary_erosion(seeds)
-        markers, n = ndi.label(seeds)
-        if n == 0:
-            # No confident interior anywhere. Fall back rather than return nothing.
-            return _components_and_giveback(fg & (probs[BAND] <= band_thresh),
-                                            fg, min_vox)
-        # A seed smaller than a quarter of min_vox is noise and would otherwise
-        # claim a basin of its own, turning one vertebra into two.
-        sizes = ndi.sum_labels(seeds, markers, index=np.arange(1, n + 1))
-        keep = np.flatnonzero(sizes >= max(min_vox // 4, 1)) + 1
-        if keep.size == 0:
-            return _components_and_giveback(fg & (probs[BAND] <= band_thresh),
-                                            fg, min_vox)
-        lut = np.zeros(n + 1, np.int32)
-        lut[keep] = np.arange(1, keep.size + 1)
-        markers = lut[markers]
+    if seeding == "erode":
+        markers, n = seeds_erode(probs, fg, seed_thresh, seed_band_max,
+                                 seed_erode)
+    elif seeding == "hmax":
+        markers, n = seeds_hmax(probs, fg, core_band_max, h, dt_cache=dt_cache)
+    else:
+        raise ValueError(f"unknown seeding {seeding!r}")
 
-        inst = _watershed(probs[BAND], markers, mask=fg).astype(np.int32)
+    if n == 0:
+        # No usable seed. Fall back rather than return nothing.
+        return _components_and_giveback(fg & (probs[BAND] <= band_thresh),
+                                        fg, min_vox)
 
-        # Watershed fills the whole foreground, so drop undersized basins and
-        # give their voxels to a neighbour rather than losing them.
-        if inst.max() == 0:
-            return inst, 0
-        counts = np.bincount(inst.ravel())
-        counts[0] = 0
-        keep2 = np.flatnonzero(counts >= min_vox)
-        if keep2.size == 0:
-            return np.zeros(inst.shape, np.int32), 0
-        lut2 = np.zeros(counts.size, np.int32)
-        lut2[keep2] = np.arange(1, keep2.size + 1)
-        inst = lut2[inst]
-        todo = fg & (inst == 0)
-        if todo.any() and (inst > 0).any():
-            _, ind = ndi.distance_transform_edt(inst == 0, return_indices=True)
-            inst[todo] = inst[tuple(ind)][todo]
-        return inst, int(keep2.size)
-
-    raise ValueError(f"unknown mode {mode!r}")
+    inst = _watershed(probs[BAND], markers, mask=fg,
+                      compactness=float(compactness)).astype(np.int32)
+    return _prune_and_giveback(inst, fg, min_vox)
 
 
-# ---------------------------------------------------------------- scoring
+# ----------------------------------------------------------------- scoring
 
 def score_instances(inst, n_inst, gt_labels, min_vox=MIN_VOX, exclude=EXCLUDE):
-    """Match predicted instances to ground-truth vertebrae and score the pairs."""
+    """Match predicted instances to ground-truth vertebrae and score the pairs.
+
+    split_gt counts ground-truth vertebrae covered by more than one sizeable
+    instance, which is the failure the surplus column only hinted at.
+    """
     gt = np.asarray(gt_labels).astype(np.int32)
     present = [int(c) for c in np.unique(gt)
                if c > 0 and int(c) not in exclude
@@ -198,6 +240,7 @@ def score_instances(inst, n_inst, gt_labels, min_vox=MIN_VOX, exclude=EXCLUDE):
 
     dices, best_of = [], {}
     missed = 0
+    split_gt = 0
     for g in present:
         gm = gt == g
         ids, counts = np.unique(inst[gm], return_counts=True)
@@ -206,6 +249,8 @@ def score_instances(inst, n_inst, gt_labels, min_vox=MIN_VOX, exclude=EXCLUDE):
             missed += 1
             dices.append(0.0)
             continue
+        if int((counts[ok] >= min_vox).sum()) > 1:
+            split_gt += 1
         b = int(ids[ok][counts[ok].argmax()])
         inter = int((inst == b)[gm].sum())
         dices.append(2.0 * inter / (int((inst == b).sum()) + int(gm.sum())))
@@ -215,7 +260,8 @@ def score_instances(inst, n_inst, gt_labels, min_vox=MIN_VOX, exclude=EXCLUDE):
     return {
         "n_gt": len(present), "n_inst": n_inst,
         "dice": float(np.mean(dices)), "missed": missed, "merged": merged,
-        "split": max(0, n_inst - len(best_of)),
+        "split_gt": split_gt,
+        "surplus": max(0, n_inst - len(best_of)),
     }
 
 
@@ -225,21 +271,31 @@ def score_patch(pred3, gt_labels, min_vox=MIN_VOX, exclude=EXCLUDE):
     return score_instances(inst, n, gt_labels, min_vox, exclude)
 
 
-# ------------------------------------------------------------------ grid
+# -------------------------------------------------------------------- grid
 
-def build_grid(modes=None, full=False):
-    """The readings to try, cheapest first. argmax is always first."""
-    grid = [{"mode": "argmax"}]
-    thr = (0.45, 0.40, 0.35, 0.30, 0.25, 0.20, 0.15) if full else (0.40, 0.30, 0.20)
-    grid += [{"mode": "thresh", "band_thresh": t} for t in thr]
-    if HAVE_WATERSHED:
-        seeds = (0.50, 0.60, 0.70) if full else (0.50, 0.60)
-        erodes = (0, 1, 2) if full else (0, 1)
-        grid += [{"mode": "watershed", "seed_thresh": s, "seed_erode": e}
-                 for s in seeds for e in erodes]
-    if modes:
-        grid = [c for c in grid if c["mode"] in modes]
-    return grid
+def build_grid(seeding=None, full=False):
+    g = [
+        {"mode": "argmax"},
+        {"mode": "thresh", "band_thresh": 0.20},
+        # the best from the previous run, carried forward as the thing to beat
+        {"mode": "watershed", "seeding": "erode", "seed_thresh": 0.60,
+         "seed_erode": 1},
+        {"mode": "watershed", "seeding": "erode", "seed_thresh": 0.60,
+         "seed_erode": 2},
+    ]
+    hs = (1.0, 1.5, 2.5, 4.0, 6.0, 8.0) if full else (1.5, 2.5, 4.0, 6.0)
+    g += [{"mode": "watershed", "seeding": "hmax", "core_band_max": 0.30,
+           "h": h} for h in hs]
+    g += [{"mode": "watershed", "seeding": "hmax", "core_band_max": 0.50,
+           "h": h} for h in ((1.5, 2.5, 4.0) if full else (2.5,))]
+    # compactness pulls the cut toward the geometric midplane where the band
+    # has nothing to say. Free to try, one config unless --full.
+    g += [{"mode": "watershed", "seeding": "hmax", "core_band_max": 0.30,
+           "h": 2.5, "compactness": c} for c in ((0.01, 0.05) if full else (0.02,))]
+    if seeding:
+        g = [c for c in g if c.get("seeding", c["mode"]) in seeding
+             or c["mode"] in seeding]
+    return g
 
 
 def describe(cfg):
@@ -247,11 +303,17 @@ def describe(cfg):
         return "argmax (baseline)"
     if cfg["mode"] == "thresh":
         return f"thresh  t={cfg['band_thresh']:.2f}"
-    return (f"watershed  seed={cfg.get('seed_thresh', SEED_THRESH):.2f} "
-            f"erode={cfg.get('seed_erode', SEED_ERODE)}")
+    s = cfg.get("seeding", "erode")
+    if s == "erode":
+        return (f"ws/erode  seed={cfg.get('seed_thresh', 0.6):.2f} "
+                f"e={cfg.get('seed_erode', 1)}")
+    tag = f"ws/hmax  core={cfg.get('core_band_max', 0.3):.2f} h={cfg.get('h', 2.5):.1f}"
+    if cfg.get("compactness"):
+        tag += f" C={cfg['compactness']}"
+    return tag
 
 
-# ---------------------------------------------------------------- checkpoint
+# -------------------------------------------------------------- checkpoint
 
 def load_model(path, device):
     raw = torch.load(path, map_location="cpu", weights_only=False)
@@ -263,23 +325,20 @@ def load_model(path, device):
             f"this checkpoint has {nc} output classes, not 3. instance_eval is "
             f"for the band model. Train with TARGETS=band.")
     m = SpineResUNet(out_channels=nc, base_filters=bf)
-    # The deep-supervision heads are inert at inference. A checkpoint trained
-    # WITH them carries ds2/ds3 weights this model does not want, and one
-    # trained without them lacks weights a ds model would want. Neither is an
-    # error, so both directions are filtered.
+    # Deep-supervision heads are inert at inference, and a checkpoint may carry
+    # them or lack them. Neither is an error, so both directions are filtered.
     missing, unexpected = m.load_state_dict(sd, strict=False)
     aux = ("ds2.", "ds3.")
     extra = [k for k in missing if not k.startswith(aux)]
     odd = [k for k in unexpected if not k.startswith(aux)]
     if extra or odd:
-        raise RuntimeError(f"checkpoint mismatch: missing {extra}, "
-                           f"unexpected {odd}")
+        raise RuntimeError(f"checkpoint mismatch: missing {extra}, unexpected {odd}")
     print(f"--> {os.path.basename(path)}  base={bf}  classes={nc}  "
           f"params {sum(p.numel() for p in m.parameters()):,}")
     return m.to(device).eval()
 
 
-# ------------------------------------------------------------------- main
+# -------------------------------------------------------------------- main
 
 @torch.no_grad()
 def main():
@@ -289,11 +348,10 @@ def main():
                                                      "../../../data/processed"))
     ap.add_argument("--split", default="val")
     ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--modes", nargs="*", default=None,
-                    choices=["argmax", "thresh", "watershed"],
-                    help="restrict the sweep to these readings")
-    ap.add_argument("--full", action="store_true",
-                    help="the wide grid, roughly three times slower")
+    ap.add_argument("--seeding", nargs="*", default=None,
+                    choices=["argmax", "thresh", "erode", "hmax"],
+                    help="restrict the sweep")
+    ap.add_argument("--full", action="store_true", help="the wide grid")
     a = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -304,12 +362,12 @@ def main():
         imgs = imgs[:a.limit]
     if not imgs:
         raise SystemExit(f"no patches under {a.root}/{a.split}/images")
+    if not HAVE_SKIMAGE:
+        raise SystemExit("needs scikit-image: pip install scikit-image")
 
-    grid = build_grid(a.modes, a.full)
-    if not HAVE_WATERSHED:
-        print("!!! scikit-image not found, watershed skipped. pip install scikit-image")
+    grid = build_grid(a.seeding, a.full)
     print(f"--> {len(imgs)} '{a.split}' patches on {device}, "
-          f"{len(grid)} readings each\n")
+          f"{len(grid)} configs each\n")
 
     rows = {describe(c): [] for c in grid}
 
@@ -321,13 +379,14 @@ def main():
         out = model(x)
         if isinstance(out, (tuple, list)):
             out = out[0]
-        # One forward pass per patch, reused by every reading. This is where
-        # the probabilities are kept instead of being collapsed to an argmax.
+        # One forward pass per patch, reused by every config. Keeping the
+        # probabilities rather than collapsing to argmax is the whole point.
         probs = torch.softmax(out.float(), dim=1)[0].cpu().numpy()
         gt = np.load(g)
+        dt_cache = {}          # distance transforms shared across h values
 
         for c in grid:
-            inst, n = instances_from_probs(probs, **c)
+            inst, n = instances_from_probs(probs, dt_cache=dt_cache, **c)
             r = score_instances(inst, n, gt)
             if r:
                 rows[describe(c)].append(r)
@@ -338,68 +397,71 @@ def main():
     # ------------------------------------------------------------- report
     def agg(rs):
         n_gt = sum(r["n_gt"] for r in rs)
-        return {
-            "dice": float(np.mean([r["dice"] for r in rs])),
-            "missed": 100 * sum(r["missed"] for r in rs) / n_gt,
-            "merged": 100 * sum(r["merged"] for r in rs) / n_gt,
-            "surplus": sum(r["split"] for r in rs),
-            "inst": float(np.mean([r["n_inst"] for r in rs])),
-            "gt": float(np.mean([r["n_gt"] for r in rs])),
-            "n_gt": n_gt, "n": len(rs),
-        }
+        return {"dice": float(np.mean([r["dice"] for r in rs])),
+                "missed": 100 * sum(r["missed"] for r in rs) / n_gt,
+                "merged": 100 * sum(r["merged"] for r in rs) / n_gt,
+                "split": 100 * sum(r["split_gt"] for r in rs) / n_gt,
+                "surplus": sum(r["surplus"] for r in rs),
+                "inst": float(np.mean([r["n_inst"] for r in rs])),
+                "gt": float(np.mean([r["n_gt"] for r in rs])),
+                "n_gt": n_gt, "n": len(rs)}
 
     table = {k: agg(v) for k, v in rows.items() if v}
     if not table:
         raise SystemExit("no patch had a scoreable vertebra")
-
     first = next(iter(table.values()))
-    print("\n" + "=" * 78)
+
+    print("\n" + "=" * 82)
     print(f"INSTANCE QUALITY, naming removed   {first['n']} patches, "
           f"{first['n_gt']} vertebrae")
-    print("=" * 78)
-    print(f"{'reading':<28} {'Dice':>7} {'merged':>8} {'missed':>8} "
-          f"{'surplus':>8} {'inst/gt':>12}")
-    print("-" * 78)
+    print("=" * 82)
+    print(f"{'config':<32}{'Dice':>8}{'merged':>8}{'split':>8}{'missed':>8}"
+          f"{'surplus':>9}{'inst/gt':>13}")
+    print("-" * 82)
     for k, v in table.items():
-        print(f"{k:<28} {v['dice']:>7.4f} {v['merged']:>7.1f}% {v['missed']:>7.1f}% "
-              f"{v['surplus']:>8d} {v['inst']:>5.2f}/{v['gt']:<6.2f}")
-    print("-" * 78)
+        print(f"{k:<32}{v['dice']:>8.4f}{v['merged']:>7.1f}%{v['split']:>7.1f}%"
+              f"{v['missed']:>7.1f}%{v['surplus']:>9d}"
+              f"{v['inst']:>7.2f}/{v['gt']:<5.2f}")
+    print("-" * 82)
 
     base = table.get("argmax (baseline)")
     if base:
-        print(f"\n  baseline check: argmax gives {base['dice']:.4f} with "
-              f"{base['merged']:.1f}% merged.")
-        print(f"  the earlier run gave 0.8099 with 13.0%. if these differ by more")
-        print(f"  than rounding, the data or checkpoint is not the same one.")
+        print(f"\n  baseline check: argmax {base['dice']:.4f} at "
+              f"{base['merged']:.1f}% merged. run 1 gave 0.8099 at 13.0%.")
+        print(f"  if those differ by more than rounding, the data or checkpoint "
+              f"is not the same.")
 
     best_k = max(table, key=lambda k: table[k]["dice"])
     best = table[best_k]
-    print(f"\n  best reading: {best_k}")
+    print(f"\n  best: {best_k}")
     print(f"    Dice   {best['dice']:.4f}" +
           (f"  ({best['dice'] - base['dice']:+.4f} vs argmax)" if base else ""))
-    print(f"    merged {best['merged']:.1f}%" +
-          (f"  ({best['merged'] - base['merged']:+.1f} points)" if base else ""))
+    print(f"    merged {best['merged']:.1f}%   split {best['split']:.1f}%   "
+          f"missed {best['missed']:.1f}%")
 
     broken = best["merged"] + best["missed"]
-    clean = (best["dice"] - (broken / 100) * 0.05) / (1 - broken / 100) \
-        if broken < 100 else float("nan")
-    print(f"\n  implied Dice of non-merged instances: {clean:.3f}")
-    print(f"  broken rate: {broken:.1f}%, and 3.5% is what 0.90 overall needs")
+    if broken < 100:
+        clean = (best["dice"] - (broken / 100) * 0.05) / (1 - broken / 100)
+        print(f"\n  implied Dice of non-merged instances: {clean:.3f}")
+    print(f"  broken (merged + missed): {broken:.1f}%, and 3.5% is what "
+          f"0.90 overall needs")
     print()
     print("  reference, 29-class model on the test set:")
     print("    0.8751 over everything, 0.9274 median, 0.9383 on its clean cases")
     print()
 
     if best["dice"] >= 0.90:
-        print("  ABOVE 0.90. The band is cutting cleanly under this reading.")
-        print("  Fix the reading in the combine script and build the namer.")
-    elif best["merged"] < 5.0:
-        print("  BELOW 0.90 but merges are under 5%. The band is no longer the")
-        print("  bottleneck, so the remaining gap is boundary quality and more")
-        print("  post-processing will not reach it. Retraining would.")
+        print("  ABOVE 0.90. Fix this config in the combine script and build")
+        print("  the namer behind it.")
+    elif best["merged"] <= 3.0 and best["split"] <= 3.0:
+        print("  BELOW 0.90 but seeding is no longer the bottleneck. The gap")
+        print("  is boundary quality, which post-processing cannot reach.")
+        print("  Retraining at radius 3 is what moves it.")
+    elif best["split"] > best["merged"]:
+        print("  Splits now dominate. Raise h, which absorbs shallow peaks.")
     else:
-        print("  BELOW 0.90 with merges still high. The band has holes the")
-        print("  reading cannot close. Retrain at radius 3, or BAND_WEIGHT 8.")
+        print("  Merges still dominate. Lower h, or lower core_band_max so the")
+        print("  interior is carved harder before the distance transform.")
 
 
 if __name__ == "__main__":
