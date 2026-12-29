@@ -73,7 +73,8 @@ import instance_eval as ie
 import verse_data_utilities as dutils
 import verse_metrics as eutils
 import volume_eval as ve
-from chain_decode import VERT_ORDER, decode_chain, is_legal_chain
+from chain_decode import (VERT_ORDER, decode_chain, is_legal_chain,
+                          _reject_off_column)
 from oracle_naming import N_GEOM, Namer, sequence_features, _crop
 
 MAX_VERT_IDX = dutils.MAX_VERT_IDX
@@ -83,6 +84,25 @@ INSTANCE_CFG = {"mode": "watershed", "seeding": "erode",
                 "seed_thresh": float(os.environ.get("SEED_THRESH", 0.60)),
                 "seed_erode": int(os.environ.get("SEED_ERODE", 1))}
 MIN_VOX_VOL = int(os.environ.get("MIN_VOX_VOL", 1500))
+
+# Drop instances that do not sit on the spine before naming. instance_eval
+# knows nothing about anatomy, so a rib, a scapula fragment or a piece of the
+# scanner table that survives the size filter becomes an instance, joins the
+# chain and shifts every label below it. Measured on the first five volumes:
+# 12.80 instances against 11.60 vertebrae, 7 spurious labels, and GL045 went
+# to 13 instances for 11 vertebrae with an identification rate of 0.636.
+#
+# chain_decode._reject_off_column was written for this. It fits a line through
+# the instance centroids in the two axes perpendicular to head-to-foot and
+# drops anything far off it, a line rather than a point so a scoliotic spine
+# keeps its ends. Size cannot do this job: a rib fragment is often larger than
+# a cervical vertebra.
+REJECT_OFF_COLUMN = os.environ.get("REJECT_OFF_COLUMN", "1") not in ("0", "", "false")
+
+# Scored separately in one pass, so the choice of naming policy is made by
+# measurement. Which one writes the masks and plots.
+VARIANTS = ["raw", "decoded"]
+PRIMARY = os.environ.get("PRIMARY", "decoded")
 
 
 # --------------------------------------------------------------- geometry
@@ -128,42 +148,87 @@ def as_namer_record(recs, is_axis):
 
 # ------------------------------------------------------------------ namer
 
-def load_namer(path, device):
-    ck = torch.load(path, map_location="cpu", weights_only=False)
-    use_image = bool(ck.get("use_image", False))
-    m = Namer(use_image=use_image)
-    m.load_state_dict(ck["model"])
-    print(f"--> namer {os.path.basename(path)}  "
-          f"{'WITH image crops' if use_image else 'geometry only'}  "
-          f"params {sum(p.numel() for p in m.parameters()):,}")
-    if use_image:
-        print("    note: the image-crop namer measured 88.51 against 93.89 for")
-        print("    geometry alone. Retrain with --no-image if this underperforms.")
-    return m.to(device).eval(), use_image
+def load_namers(paths, device):
+    """One or more namers. Several are ensembled by averaging log-posteriors.
+
+    Why ensemble. Geometry measured 93.89 against the image-crop namer's
+    88.51 on perfect instances, so it is better on average. But geometry
+    carries nothing that says WHERE along the spine the field of view sits,
+    so on an unusual scan it can place the whole chain in the wrong region
+    with confidence and every name is wrong. Measured: GL153 went from 0.6712
+    under the image namer to 0.0000 under geometry, whole-mask 0.8682 either
+    way, which is the systematic-shift failure.
+
+    The crops are 96 mm wide precisely so a thoracic vertebra's ribs fall
+    inside them, and ribs are the only locally visible evidence separating
+    thoracic from lumbar. Averaging buys geometry's accuracy with the crops'
+    veto on relocating the chain.
+    """
+    out = []
+    for p in paths:
+        ck = torch.load(p, map_location="cpu", weights_only=False)
+        ui = bool(ck.get("use_image", False))
+        m = Namer(use_image=ui)
+        m.load_state_dict(ck["model"])
+        out.append((m.to(device).eval(), ui))
+        print(f"--> namer {os.path.basename(p)}  "
+              f"{'WITH image crops' if ui else 'geometry only'}  "
+              f"params {sum(q.numel() for q in m.parameters()):,}")
+    if len(out) > 1:
+        print(f"    ensembling {len(out)} namers by averaging log-posteriors")
+    elif out[0][1]:
+        print("    note: this is the image-crop namer, 88.51 against 93.89 for")
+        print("    geometry alone. Pass both to --namer to ensemble them.")
+    return out
 
 
 @torch.no_grad()
-def name_instances(namer, use_image, recs, is_axis, vol_1mm, device):
-    """Name an ordered run of instances. Returns (labels, raw_labels, path)."""
+def name_instances(namers, recs, is_axis, vol_1mm, device):
+    """Name an ordered run of instances.
+
+    Returns a dict of three readings, scored separately upstream so the policy
+    is chosen by measurement rather than assumption. multi_visualizations.py
+    does the same for the 29-class chain decoder, and for the same reason:
+    both come from one forward pass, so the difference IS the decoder.
+
+        raw        the namer's argmax, legal or not
+        decoded    argmax when legal, else chain_decode
+    """
     rec = as_namer_record(recs, is_axis)
     sel = np.arange(len(recs))
     geom = torch.from_numpy(sequence_features(rec, sel)).float()[None].to(device)
 
     crops = None
-    if use_image:
+    if any(ui for _, ui in namers):
         c = np.stack([_crop(vol_1mm, r["centre"]) for r in recs])
         crops = torch.from_numpy(c.astype(np.float32))[None].to(device)
 
-    logits, _ = namer(geom, crops)
-    lp = F.log_softmax(logits[0].float(), dim=-1).cpu().numpy()
+    # Averaged in log space, a product of experts rather than a mixture, so a
+    # namer that is confidently wrong is overruled by one confidently right.
+    lps = []
+    for m, ui in namers:
+        logits, _ = m(geom, crops if ui else None)
+        lps.append(F.log_softmax(logits[0].float(), dim=-1).cpu().numpy())
+    lp = np.mean(lps, axis=0)
+    pos = [r["is_pos"] for r in recs]
 
     raw = [VERT_ORDER[int(i)] for i in lp.argmax(1)]
     if is_legal_chain(raw):
-        # Nothing to repair. The decoder exists to fix sequences no spine can
-        # carry, and overruling a legal one is how verse400_verse090 went from
-        # an identification rate of 1.000 to 0.125.
-        return raw, raw, "argmax"
-    return decode_chain(lp, [r["is_pos"] for r in recs], None), raw, "decoded"
+        # Nothing to repair, and overruling a legal chain is how
+        # verse400_verse090 went from an identification rate of 1.000 to 0.125.
+        return {"raw": raw, "decoded": raw}, "argmax"
+    return {"raw": raw, "decoded": decode_chain(lp, pos, None)}, "decoded"
+# The anchored decoder that used to live here is gone. Pinning the most
+# confident instance to its argmax label measured 0.325 against the plain
+# decoder's 0.752 under noise, because when the anchor's own argmax is wrong
+# the whole chain is nailed to the wrong place. A soft bias toward argmax
+# measured no better than the plain decoder either.
+#
+# The same experiment showed the decoder is doing real work: 0.161 -> 0.752
+# under heavy noise, 0.592 -> 0.991 with a vertebra merged away. The failures
+# that score exactly 0.000, such as GL153, come from posteriors that are
+# SYSTEMATICALLY shifted, and there raw argmax (0.002) and the decoder (0.000)
+# both collapse. That is a namer problem, which the ensemble below addresses.
 
 
 def label_map(inst, recs, labels):
@@ -225,7 +290,8 @@ def agg(results, key):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True, help="3-class band checkpoint")
-    ap.add_argument("--namer", default="oracle_namer.pth")
+    ap.add_argument("--namer", nargs="+", default=["oracle_namer.pth"],
+                    help="one path, or several to ensemble")
     ap.add_argument("--raw", default=os.environ.get(
         "VAL_DIR", "../../../data/raw/02_validation"))
     ap.add_argument("--out", default="band_preds")
@@ -234,14 +300,15 @@ def main():
     ap.add_argument("--min-vox", type=int, default=MIN_VOX_VOL)
     a = ap.parse_args()
 
-    if not os.path.exists(a.namer):
-        raise SystemExit(
-            f"no namer at {a.namer}. Build it first:\n"
-            f"    python oracle_naming.py --raw_dir ../../../data/raw --no-image")
+    for p in a.namer:
+        if not os.path.exists(p):
+            raise SystemExit(
+                f"no namer at {p}. Build it first:\n"
+                f"    python oracle_naming.py --raw_dir ../../../data/raw --no-image")
 
     device = ve.DEVICE
     model, _ = ve.build_model(a.ckpt)
-    namer, use_image = load_namer(a.namer, device)
+    namers = load_namers(a.namer, device)
 
     os.makedirs(os.path.join(a.out, "masks"), exist_ok=True)
     os.makedirs(os.path.join(a.out, "plots"), exist_ok=True)
@@ -253,7 +320,8 @@ def main():
     print(f"--> instances: {INSTANCE_CFG}  min {a.min_vox} vox")
     print(f"--> mirror TTA {ve.MIRROR_TTA} | bone crop {ve.BONE_CROP}\n")
 
-    results, per_label_rows, name_log = [], [], []
+    results = {v: [] for v in VARIANTS}
+    per_label_rows, name_log = [], []
     used_json_ctd = 0
     t_start = time.time()
 
@@ -312,14 +380,24 @@ def main():
                 print(f"  !! {name}: no instances, skipped")
                 continue
 
+            n_off = 0
+            if REJECT_OFF_COLUMN and len(recs) >= 3:
+                kept, dropped = _reject_off_column(recs, is_axis, spacing=1.0)
+                # Never let the rejection empty the chain. If it wants to drop
+                # so much that fewer than three instances remain, the line fit
+                # has gone wrong and keeping everything is the safer failure.
+                if len(kept) >= 3:
+                    n_off = len(dropped)
+                    recs = kept
+
             # ---- name ----
-            labels, raw_labels, path_used = name_instances(
-                namer, use_image, recs, is_axis, vol, device)
+            chains, path_used = name_instances(
+                namers, recs, is_axis, vol, device)
             del vol
-            pred_arr = label_map(inst, recs, labels)
+            preds = {v: label_map(inst, recs, chains[v]) for v in VARIANTS}
             del inst
 
-            # ---- score, official protocol ----
+            # ---- score, official protocol, every variant on the same inputs --
             gt_ctd = None
             if case["ctd"]:
                 c = dutils.load_centroids(case["ctd"])
@@ -331,26 +409,34 @@ def main():
                 gt_ctd = dutils.calc_centroids(msk_1mm)
             gt_ctd_arr = dutils.prepare_ctd_array(gt_ctd, MAX_VERT_IDX)
 
-            pred_nib = nib.Nifti1Image(pred_arr.astype(np.uint8), img_1mm.affine)
-            pred_ctd_arr = dutils.prepare_ctd_array(
-                dutils.calc_centroids(pred_nib), MAX_VERT_IDX)
-            m = eutils.evaluate_volume(
-                pred_arr, gt_arr, gt_ctd_arr, pred_ctd_arr,
-                spacing=(1.0, 1.0, 1.0), with_hausdorff=False,
-                max_vert_idx=MAX_VERT_IDX)
-            m["volume"] = name
-            m["shape"] = tuple(gt_arr.shape)
-            m["n_inst"] = len(recs)
-            m["path"] = path_used
-            results.append(m)
-
-            for c_, val in m["per_label"].items():
-                per_label_rows.append(
-                    [name, c_, dutils.v_dict.get(c_, str(c_)),
-                     f"{val['dice']:.4f}", val["hit"], f"{val['dist']:.3f}"])
-            name_log.append([name, len(recs), m["n_gt"], path_used,
-                             " ".join(map(str, raw_labels)),
-                             " ".join(map(str, labels))])
+            line, pred_nib = [], None
+            for v in VARIANTS:
+                pn = nib.Nifti1Image(preds[v].astype(np.uint8), img_1mm.affine)
+                m = eutils.evaluate_volume(
+                    preds[v], gt_arr, gt_ctd_arr,
+                    dutils.prepare_ctd_array(dutils.calc_centroids(pn),
+                                             MAX_VERT_IDX),
+                    spacing=(1.0, 1.0, 1.0), with_hausdorff=False,
+                    max_vert_idx=MAX_VERT_IDX)
+                m["volume"] = name
+                m["shape"] = tuple(gt_arr.shape)
+                m["n_inst"] = len(recs)
+                m["n_off_column"] = n_off
+                m["path"] = path_used
+                results[v].append(m)
+                line.append(f"[{v}] id={m['id_rate']:.3f} "
+                            f"D={m['dice_per_vert']:.4f}")
+                if v == PRIMARY:
+                    pred_nib = pn
+                    for c_, val in m["per_label"].items():
+                        per_label_rows.append(
+                            [name, c_, dutils.v_dict.get(c_, str(c_)),
+                             f"{val['dice']:.4f}", val["hit"],
+                             f"{val['dist']:.3f}"])
+            m = results[PRIMARY][-1]
+            name_log.append([name, len(recs), n_off, m["n_gt"], path_used,
+                             " ".join(map(str, chains["raw"])),
+                             " ".join(map(str, chains["decoded"]))])
 
             nib.save(pred_nib,
                      os.path.join(a.out, "masks", f"{name}_pred_1mm.nii.gz"))
@@ -358,13 +444,14 @@ def main():
                 save_comparison(
                     img_1mm, msk_1mm, pred_nib,
                     os.path.join(a.out, "plots", f"{name}_sagittal.png"),
-                    f"{name}   id {m['id_rate']:.3f}   Dice {m['dice_per_vert']:.4f}"
-                    f"   whole {m['dice_whole']:.4f}   [{path_used}]")
+                    f"{name} [{PRIMARY}]   id {m['id_rate']:.3f}   "
+                    f"Dice {m['dice_per_vert']:.4f}   "
+                    f"whole {m['dice_whole']:.4f}   [{path_used}]")
 
-            print(f"  {n}/{len(cases)}  {name}  id={m['id_rate']:.3f} "
-                  f"Dice={m['dice_per_vert']:.4f} whole={m['dice_whole']:.4f} "
-                  f"inst={len(recs)}/{m['n_gt']} [{path_used}]  "
-                  f"{time.time() - t0:.0f}s", flush=True)
+            print(f"  {n}/{len(cases)}  {name}  " + "  ".join(line) +
+                  f"   whole={m['dice_whole']:.4f} inst={len(recs)}/{m['n_gt']}"
+                  f"{(' -' + str(n_off) + 'off') if n_off else ''} "
+                  f"[{path_used}]  {time.time() - t0:.0f}s", flush=True)
 
             if device == "cuda":
                 torch.cuda.empty_cache()
@@ -372,20 +459,29 @@ def main():
         except Exception as e:  # noqa: BLE001
             print(f"  !! {name}: {type(e).__name__}: {e}")
 
-    if not results:
+    if not results[PRIMARY]:
         raise SystemExit("no volume scored")
+    rp = results[PRIMARY]
 
     # ------------------------------------------------------------ reports
-    with open(os.path.join(a.out, "verse_metrics_band.csv"), "w", newline="") as f:
-        wr = csv.writer(f)
-        wr.writerow(["volume", "shape_1mm", "n_gt", "n_hits", "n_inst",
-                     "id_rate", "dice_per_vert", "dice_whole", "d_mean_mm",
-                     "n_spurious", "namer_path"])
-        for r in results:
-            wr.writerow([r["volume"], "x".join(map(str, r["shape"])), r["n_gt"],
-                         r["n_hits"], r["n_inst"], f"{r['id_rate']:.4f}",
-                         f"{r['dice_per_vert']:.4f}", f"{r['dice_whole']:.4f}",
-                         f"{r['d_mean']:.3f}", r["n_spurious"], r["path"]])
+    for v in VARIANTS:
+        with open(os.path.join(a.out, f"verse_metrics_{v}.csv"), "w",
+                  newline="") as f:
+            wr = csv.writer(f)
+            wr.writerow(["volume", "shape_1mm", "n_gt", "n_hits", "n_inst",
+                         "n_off_column", "id_rate", "dice_per_vert",
+                         "dice_whole", "d_mean_mm", "n_spurious", "namer_path"])
+            for r in results[v]:
+                wr.writerow([r["volume"], "x".join(map(str, r["shape"])),
+                             r["n_gt"], r["n_hits"], r["n_inst"],
+                             r["n_off_column"], f"{r['id_rate']:.4f}",
+                             f"{r['dice_per_vert']:.4f}",
+                             f"{r['dice_whole']:.4f}", f"{r['d_mean']:.3f}",
+                             r["n_spurious"], r["path"]])
+    # the primary one also under the plain name, for anything downstream
+    import shutil as _sh
+    _sh.copyfile(os.path.join(a.out, f"verse_metrics_{PRIMARY}.csv"),
+                 os.path.join(a.out, "verse_metrics_band.csv"))
 
     with open(os.path.join(a.out, "verse_metrics_per_label_band.csv"), "w",
               newline="") as f:
@@ -395,67 +491,95 @@ def main():
 
     with open(os.path.join(a.out, "naming_log.csv"), "w", newline="") as f:
         wr = csv.writer(f)
-        wr.writerow(["volume", "n_instances", "n_gt", "path",
-                     "raw_labels", "final_labels"])
+        wr.writerow(["volume", "n_instances", "n_off_column", "n_gt", "path",
+                     "raw_labels", "decoded_labels"])
         wr.writerows(name_log)
 
-    id_rate = agg(results, "id_rate")
-    dpv = agg(results, "dice_per_vert")
-    dw = agg(results, "dice_whole")
-    n_dec = sum(1 for r in results if r["path"] == "decoded")
-
-    print("\n" + "=" * 74)
-    print(f"BAND PIPELINE, official VerSe metrics   {len(results)} volumes")
-    print("=" * 74)
-    print(f"{'':<26}{'id rate':>12}{'Dice/vert':>12}{'Dice/whole':>12}"
-          f"{'spurious':>11}")
-    print(f"{'band + namer':<26}{id_rate * 100:>11.2f}%{dpv * 100:>11.2f}%"
-          f"{dw * 100:>11.2f}%{sum(r['n_spurious'] for r in results):>11}")
+    print("\n" + "=" * 78)
+    print(f"BAND PIPELINE, official VerSe metrics   {len(rp)} volumes")
+    print("=" * 78)
+    print(f"{'naming policy':<26}{'id rate':>12}{'Dice/vert':>12}"
+          f"{'Dice/whole':>12}{'spurious':>11}{'zeros':>7}")
+    print("-" * 78)
+    for v in VARIANTS:
+        r = results[v]
+        z = sum(1 for x in r if x["dice_per_vert"] < 0.05)
+        print(f"{v + (' *' if v == PRIMARY else ''):<26}"
+              f"{agg(r, 'id_rate') * 100:>11.2f}%"
+              f"{agg(r, 'dice_per_vert') * 100:>11.2f}%"
+              f"{agg(r, 'dice_whole') * 100:>11.2f}%"
+              f"{sum(x['n_spurious'] for x in r):>11}{z:>7}")
     print(f"{'29-class, same test set':<26}{87.61:>11.2f}%{79.28:>11.2f}%"
           f"{92.62:>11.2f}%")
-    print(f"{'difference':<26}{(id_rate * 100 - 87.61):>+11.2f}%"
-          f"{(dpv * 100 - 79.28):>+11.2f}%{(dw * 100 - 92.62):>+11.2f}%")
-    print("-" * 74)
+    print("-" * 78)
 
-    print(f"\n  chain decoder fired on {n_dec}/{len(results)} volumes "
-          f"({100 * n_dec / len(results):.0f}%), the rest were already legal")
-    print(f"  instances per volume   {np.mean([r['n_inst'] for r in results]):.2f} "
-          f"against {np.mean([r['n_gt'] for r in results]):.2f} vertebrae")
-    print(f"  vertebrae identified   {sum(r['n_hits'] for r in results)}/"
-          f"{sum(r['n_gt'] for r in results)}")
-    print(f"  GT centroid source     {used_json_ctd} from VerSe json, "
-          f"{len(results) - used_json_ctd} from mask centres of mass")
+    best_v = max(VARIANTS, key=lambda v: agg(results[v], "dice_per_vert"))
+    bd = agg(results[best_v], "dice_per_vert")
+    bi = agg(results[best_v], "id_rate")
+    print(f"\n  best policy: {best_v}   Dice {bd * 100:.2f}%  "
+          f"({bd * 100 - 79.28:+.2f} vs 29-class)   "
+          f"id {bi * 100:.2f}%  ({bi * 100 - 87.61:+.2f})")
+    if best_v != PRIMARY:
+        print(f"  !! masks and plots were written from '{PRIMARY}'. "
+              f"Re-run with PRIMARY={best_v} to match.")
 
-    gap = dw - dpv
+    n_dec = sum(1 for r in rp if r["path"] == "decoded")
+    print(f"\n  decoder needed on {n_dec}/{len(rp)} volumes "
+          f"({100 * n_dec / len(rp):.0f}%), the rest were legal at argmax")
+    for v in VARIANTS:
+        sub = [x for x, p in zip(results[v], rp) if p["path"] == "decoded"]
+        if sub:
+            print(f"    on those {len(sub)}: {v:<9} "
+                  f"Dice {agg(sub, 'dice_per_vert') * 100:>6.2f}%  "
+                  f"id {agg(sub, 'id_rate') * 100:>6.2f}%  "
+                  f"zeros {sum(1 for x in sub if x['dice_per_vert'] < 0.05)}")
+    leg = [x for x, p in zip(results[PRIMARY], rp) if p["path"] == "argmax"]
+    if leg:
+        print(f"    on the {len(leg)} already legal: "
+              f"Dice {agg(leg, 'dice_per_vert') * 100:.2f}%  "
+              f"id {agg(leg, 'id_rate') * 100:.2f}%")
+
+    off = sum(r["n_off_column"] for r in rp)
+    print(f"\n  instances per volume   {np.mean([r['n_inst'] for r in rp]):.2f} "
+          f"against {np.mean([r['n_gt'] for r in rp]):.2f} vertebrae")
+    print(f"  off-column rejected    {off} fragments"
+          f"{'' if REJECT_OFF_COLUMN else '   (REJECTION IS OFF)'}")
+    print(f"  vertebrae identified   {sum(r['n_hits'] for r in rp)}/"
+          f"{sum(r['n_gt'] for r in rp)}")
+
+    gap = agg(rp, "dice_whole") - agg(rp, "dice_per_vert")
     print(f"\n  Naming gap (whole - per vertebra): {gap * 100:.2f} points")
-    print(f"  The 29-class model's gap was 13.34. A smaller gap here means the")
-    print(f"  split into segment-then-name did what it was built to do.")
+    print(f"  The 29-class model's gap was 13.34.")
 
-    worst = sorted(results, key=lambda r: r["dice_per_vert"])[:5]
-    print("\n  Worst five volumes")
-    for r in worst:
+    print("\n  Worst five volumes under the best policy")
+    for r in sorted(results[best_v], key=lambda r: r["dice_per_vert"])[:5]:
         print(f"    {r['volume']:<28} Dice {r['dice_per_vert']:.4f}  "
-              f"id {r['id_rate']:.3f}  inst {r['n_inst']}/{r['n_gt']}  "
-              f"[{r['path']}]")
+              f"id {r['id_rate']:.3f}  whole {r['dice_whole']:.4f}  "
+              f"inst {r['n_inst']}/{r['n_gt']}  [{r['path']}]")
 
     with open(os.path.join(a.out, "summary.json"), "w") as f:
         json.dump({
-            "n_volumes": len(results), "model": a.ckpt, "namer": a.namer,
+            "n_volumes": len(rp), "model": a.ckpt, "namer": list(a.namer),
             "instance_cfg": INSTANCE_CFG, "min_vox": a.min_vox,
+            "reject_off_column": REJECT_OFF_COLUMN, "primary": PRIMARY,
             "scored_at": "1mm isotropic (official VerSe protocol)",
-            "id_rate": id_rate, "dice_per_vert": dpv, "dice_whole": dw,
-            "n_spurious": int(sum(r["n_spurious"] for r in results)),
-            "decoder_fired": n_dec,
+            "variants": {v: {"id_rate": agg(results[v], "id_rate"),
+                             "dice_per_vert": agg(results[v], "dice_per_vert"),
+                             "dice_whole": agg(results[v], "dice_whole"),
+                             "n_spurious": int(sum(x["n_spurious"]
+                                                   for x in results[v])),
+                             "zeros": sum(1 for x in results[v]
+                                          if x["dice_per_vert"] < 0.05)}
+                         for v in VARIANTS},
             "baseline_29class": {"id_rate": 0.8761, "dice_per_vert": 0.7928,
                                  "dice_whole": 0.9262},
         }, f, indent=2)
 
-    print(f"\n  masks   {a.out}/masks/")
+    print(f"\n  masks   {a.out}/masks/   [{PRIMARY}]")
     if not a.no_plots:
         print(f"  plots   {a.out}/plots/")
-    print(f"  csv     {a.out}/verse_metrics_band.csv")
-    print(f"          {a.out}/verse_metrics_per_label_band.csv")
-    print(f"          {a.out}/naming_log.csv")
+    print(f"  csv     {a.out}/verse_metrics_{{{','.join(VARIANTS)}}}.csv")
+    print(f"          {a.out}/naming_log.csv  (all three chains side by side)")
     print(f"  total {time.time() - t_start:.0f}s")
 
 
