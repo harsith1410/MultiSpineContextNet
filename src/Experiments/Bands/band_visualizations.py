@@ -101,8 +101,20 @@ REJECT_OFF_COLUMN = os.environ.get("REJECT_OFF_COLUMN", "1") not in ("0", "", "f
 
 # Scored separately in one pass, so the choice of naming policy is made by
 # measurement. Which one writes the masks and plots.
-VARIANTS = ["raw", "decoded"]
-PRIMARY = os.environ.get("PRIMARY", "decoded")
+# How much of the chain the decoder may rewrite before it is distrusted.
+# Measured on 24 volumes with the geometry namer: the decoder helped 10 cases
+# by +0.092 each and hurt 5 by -0.160 each, including three driven to exactly
+# zero while raw argmax kept 0.2224, 0.1414 and 0.3837. Its gains and its
+# catastrophes cancel, so the whole value of the decoder is in separating
+# them.
+#
+# The separating idea is that a REPAIR touches a few labels. A rewrite of most
+# of the chain is the decoder relocating the spine, which is the failure that
+# scores zero. Several thresholds are scored at once, costing nothing extra
+# since they all read the same two chains, so the data picks the threshold.
+GUARDS = [0.34, 0.50, 0.67]
+VARIANTS = ["raw", "decoded"] + [f"guard{g:.2f}" for g in GUARDS]
+PRIMARY = os.environ.get("PRIMARY", "guard0.50")
 
 
 # --------------------------------------------------------------- geometry
@@ -191,8 +203,10 @@ def name_instances(namers, recs, is_axis, vol_1mm, device):
     does the same for the 29-class chain decoder, and for the same reason:
     both come from one forward pass, so the difference IS the decoder.
 
-        raw        the namer's argmax, legal or not
-        decoded    argmax when legal, else chain_decode
+        raw          the namer's argmax, legal or not
+        decoded      argmax when legal, else chain_decode
+        guard<f>     decoded, unless it rewrote more than f of the chain,
+                     in which case raw
     """
     rec = as_namer_record(recs, is_axis)
     sel = np.arange(len(recs))
@@ -216,8 +230,8 @@ def name_instances(namers, recs, is_axis, vol_1mm, device):
     if is_legal_chain(raw):
         # Nothing to repair, and overruling a legal chain is how
         # verse400_verse090 went from an identification rate of 1.000 to 0.125.
-        return {"raw": raw, "decoded": raw}, "argmax"
-    return {"raw": raw, "decoded": decode_chain(lp, pos, None)}, "decoded"
+        return _with_guards(raw, raw), "argmax"
+    return _with_guards(raw, decode_chain(lp, pos, None)), "decoded"
 # The anchored decoder that used to live here is gone. Pinning the most
 # confident instance to its argmax label measured 0.325 against the plain
 # decoder's 0.752 under noise, because when the anchor's own argmax is wrong
@@ -229,6 +243,16 @@ def name_instances(namers, recs, is_axis, vol_1mm, device):
 # that score exactly 0.000, such as GL153, come from posteriors that are
 # SYSTEMATICALLY shifted, and there raw argmax (0.002) and the decoder (0.000)
 # both collapse. That is a namer problem, which the ensemble below addresses.
+
+
+def _with_guards(raw, decoded):
+    """Every naming policy, from the two chains the namer and decoder produced."""
+    out = {"raw": raw, "decoded": decoded}
+    n = max(len(raw), 1)
+    changed = sum(a != b for a, b in zip(raw, decoded)) / n
+    for g in GUARDS:
+        out[f"guard{g:.2f}"] = raw if changed > g else decoded
+    return out
 
 
 def label_map(inst, recs, labels):
@@ -424,8 +448,9 @@ def main():
                 m["n_off_column"] = n_off
                 m["path"] = path_used
                 results[v].append(m)
-                line.append(f"[{v}] id={m['id_rate']:.3f} "
-                            f"D={m['dice_per_vert']:.4f}")
+                if v in ("raw", "decoded", PRIMARY):
+                    line.append(f"[{v}] id={m['id_rate']:.3f} "
+                                f"D={m['dice_per_vert']:.4f}")
                 if v == PRIMARY:
                     pred_nib = pn
                     for c_, val in m["per_label"].items():
@@ -434,7 +459,11 @@ def main():
                              f"{val['dice']:.4f}", val["hit"],
                              f"{val['dist']:.3f}"])
             m = results[PRIMARY][-1]
+            rewrote = (sum(a != b for a, b in zip(chains["raw"],
+                                                  chains["decoded"]))
+                       / max(len(chains["raw"]), 1))
             name_log.append([name, len(recs), n_off, m["n_gt"], path_used,
+                             f"{rewrote:.3f}",
                              " ".join(map(str, chains["raw"])),
                              " ".join(map(str, chains["decoded"]))])
 
@@ -492,7 +521,7 @@ def main():
     with open(os.path.join(a.out, "naming_log.csv"), "w", newline="") as f:
         wr = csv.writer(f)
         wr.writerow(["volume", "n_instances", "n_off_column", "n_gt", "path",
-                     "raw_labels", "decoded_labels"])
+                     "rewrote_frac", "raw_labels", "decoded_labels"])
         wr.writerows(name_log)
 
     print("\n" + "=" * 78)
@@ -579,7 +608,7 @@ def main():
     if not a.no_plots:
         print(f"  plots   {a.out}/plots/")
     print(f"  csv     {a.out}/verse_metrics_{{{','.join(VARIANTS)}}}.csv")
-    print(f"          {a.out}/naming_log.csv  (all three chains side by side)")
+    print(f"          {a.out}/naming_log.csv  (raw, decoded, rewrite fraction)")
     print(f"  total {time.time() - t_start:.0f}s")
 
 
