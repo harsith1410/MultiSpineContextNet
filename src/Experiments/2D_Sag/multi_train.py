@@ -1,10 +1,8 @@
 import torch
-import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
-from multi_dataset import SpineDataset, PATCH_SHAPE
-from coarse_dataset import CoarseSpineDataset, COARSE_SHAPE
-from multi_model import SpineResUNet
+from multi_dataset import SagittalDataset
+from multi_model import SagResUNet
 import os
 import re
 import random
@@ -15,61 +13,67 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from losses import (CEDiceLoss, DeepSupervisionLoss, NUM_CLASSES,
-                    foreground_dice, hard_dice_stats)
+                        foreground_dice, hard_dice_stats)
 import numpy as np
 from tqdm import tqdm
 
 # ---------------- config ----------------
-BATCH_SIZE = 4          # micro-batch actually sent to the GPU
-ACCUM_STEPS = 1         # raise to 2 and drop BATCH_SIZE to 2 if you hit OOM
+BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 4))
+ACCUM_STEPS = int(os.environ.get("ACCUM_STEPS", 1))
 LR = float(os.environ.get("LR", 0.001))
-EPOCHS = int(os.environ.get("EPOCHS", 100))
-BASE_FILTERS = int(os.environ.get("BASE_FILTERS", 24))
-#   16 -> 5.9M params, 20 -> 9.2M, 24 -> 13.3M
+EPOCHS = int(os.environ.get("EPOCHS", 60))
 
-# Augmentation is now doing real work, so the loader needs more hands. At
-# num_workers=2 the affine transform becomes the bottleneck and the GPU idles.
+# At 4 poolings and cap 256: 16 -> 2.6M params, 24 -> 4.4M, 32 -> 6.8M,
+# 48 -> 8.2M. Starting at 32 deliberately: 19,409 slices sound like a lot, but
+# adjacent sagittal slices are highly correlated, so the effective sample size
+# is nearer 107 spines times a handful of distinct views. Raise it only if
+# training loss plateaus well above zero.
+BASE_FILTERS = int(os.environ.get("BASE_FILTERS", 32))
+
+# The width cap matters more than BASE_FILTERS, because the deep levels hold
+# most of the parameters. Raising it to 512 roughly doubles the model and
+# changes the receptive field not at all. 6.8 M is half the 3D model's 13.3 M.
+MAX_FILTERS = int(os.environ.get("MAX_FILTERS", 256))
+
+# Four encoder levels and four decoder levels. The reach that pooling depth
+# would have bought is bought instead by anisotropic dilation at the
+# bottleneck, which keeps a 16 x 44 feature map there instead of 4 x 11.
+POOLS = int(os.environ.get("POOLS", 4))
+
+# The affine augmentation resamples five channels of 180k pixels per sample,
+# so the loader needs hands or the GPU idles.
 NUM_WORKERS = int(os.environ.get("NUM_WORKERS", 6))
 
-# "patch"  = the 1 mm patch dataset, six vertebrae per sample
-# "coarse" = whole spines at 4 mm, every sample contains C1 and L5
-DATASET = os.environ.get("DATASET", "patch")
-if DATASET == "coarse":
-    _DS, PATCH_SHAPE = CoarseSpineDataset, COARSE_SHAPE
-else:
-    _DS = SpineDataset
-USE_AMP = True          # mixed precision, roughly halves activation memory
+SAG_MODE = os.environ.get("SAG_MODE", "seg")
+CHANNELS = int(os.environ.get("SAG_CHANNELS", 5))
 
-# Auxiliary segmentation heads at the 1/2 and 1/4 decoder levels. Costs two
-# 1x1 convolutions and gives the middle of the decoder a direct gradient.
+USE_AMP = True
 DEEP_SUPERVISION = os.environ.get("DEEP_SUPERVISION", "1") not in ("0", "", "false")
-
-# "poly" is nnU-Net's schedule and is the default here. ReduceLROnPlateau with
-# patience 5 over a 100-epoch run tends to collapse the rate in the first third
-# and then never recover, which is what the old default did.
 SCHED = os.environ.get("SCHED", "poly")
 
-# Which number decides the best checkpoint. The old code used validation loss,
-# but the thing the final metric actually rests on is whether each vertebra got
-# the right NAME: the test data says per-vertebra Dice tracks identification
-# almost perfectly and is flat in binary Dice.
+# Which number decides the best checkpoint. Same reasoning as the 3D run: the
+# final metric rests on whether each vertebra got the right NAME, and
+# per-vertebra Dice tracks identification almost perfectly while binary Dice is
+# flat across it.
 SELECT_ON = os.environ.get("SELECT_ON", "naming")   # naming | dice | loss
 
+# Local smoke test. SMOKE=64 trains on 64 slices for 2 epochs with S3 off, so
+# you can prove the loop works before spending GPU time.
+SMOKE = int(os.environ.get("SMOKE", 0))
+
 # ---------------- checkpointing ----------------
-# RUN_NAME keys both the local folder and the S3 prefix. Change it per
-# experiment so runs never overwrite each other.
-RUN_NAME = os.environ.get("RUN_NAME", "depth4")
-
-# Local scratch. On the EC2 instance this sits on the ephemeral NVMe and is
-# wiped when the instance stops, which is exactly why S3 is the durable copy.
+RUN_NAME = os.environ.get("RUN_NAME", "sag2d")
 CKPT_LOCAL = os.environ.get("CKPT_LOCAL", f"checkpoints/{RUN_NAME}")
-
-# Durable copy. Set to "" to disable S3 entirely and run purely local.
 CKPT_S3 = os.environ.get(
     "CKPT_S3", f"s3://harsith-verse20/checkpoints/{RUN_NAME}"
 ).rstrip("/")
+MODEL_DIR = os.environ.get("MODEL_DIR", "models")
 
-KEEP_LAST = 2           # how many per-epoch checkpoints to retain
+KEEP_LAST = 2
+if SMOKE:
+    EPOCHS = min(EPOCHS, 2)
+    CKPT_S3 = ""
+    NUM_WORKERS = min(NUM_WORKERS, 2)
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 if torch.backends.mps.is_available():
@@ -84,8 +88,6 @@ AMP_DTYPE = (
 
 
 # ---------------- S3 helpers ----------------
-# Uses whichever CLI is on PATH. s5cmd if present because it is much faster,
-# otherwise the AWS CLI, which ships with the Deep Learning AMI.
 _S5 = shutil.which("s5cmd")
 _AWS = shutil.which("aws")
 
@@ -143,7 +145,7 @@ def s3_delete(key):
 
 
 # ---------------- checkpoint save / load ----------------
-def save_checkpoint(epoch, model, optimizer, scheduler, scaler, best):
+def save_checkpoint(epoch, model, optimizer, scheduler, scaler, best, cfg):
     """Atomic local write, then push to S3, then prune old copies."""
     os.makedirs(CKPT_LOCAL, exist_ok=True)
 
@@ -156,16 +158,7 @@ def save_checkpoint(epoch, model, optimizer, scheduler, scaler, best):
         "optimizer": optimizer.state_dict(),
         "scheduler": scheduler.state_dict(),
         "scaler": scaler.state_dict(),
-        "config": {
-            "batch_size": BATCH_SIZE,
-            "accum_steps": ACCUM_STEPS,
-            "lr": LR,
-            "base_filters": BASE_FILTERS,
-            "patch_shape": PATCH_SHAPE,
-            "num_classes": NUM_CLASSES,
-            "deep_supervision": DEEP_SUPERVISION,
-            "sched": SCHED,
-        },
+        "config": cfg,
         "rng": {
             "torch": torch.get_rng_state(),
             "cuda": torch.cuda.get_rng_state_all() if DEVICE == "cuda" else None,
@@ -188,9 +181,12 @@ def save_checkpoint(epoch, model, optimizer, scheduler, scaler, best):
     _prune(epoch)
 
 
-def save_best(model, best, epoch):
-    os.makedirs("models", exist_ok=True)
-    path = f"models/best_model_{RUN_NAME}.pth"
+def save_best(model, best, epoch, cfg):
+    # The 3D script makes ../Multi/models but saves to models/, so the mkdir
+    # protects the wrong directory and the save fails if models/ is absent.
+    # One directory, used for both.
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    path = os.path.join(MODEL_DIR, f"best_model_{RUN_NAME}.pth")
     tmp = path + ".tmp"
     torch.save(
         {
@@ -199,11 +195,10 @@ def save_best(model, best, epoch):
             "best_val_loss": best["loss"],
             "best_score": best["score"],
             "select_on": SELECT_ON,
-            "base_filters": BASE_FILTERS,
-            "num_classes": NUM_CLASSES,
-            # The inference scripts read the architecture straight off the
-            # weights, and the auxiliary heads are inert outside training, so
-            # this flag is recorded for provenance only.
+            "config": cfg,
+            # The inference script reads the architecture off the weights, and
+            # the auxiliary heads are inert outside training, so this flag is
+            # recorded for provenance only.
             "deep_supervision": DEEP_SUPERVISION,
         },
         tmp,
@@ -233,9 +228,9 @@ def _prune(current_epoch):
 def load_latest(model, optimizer, scheduler, scaler):
     """Find the newest checkpoint, local or S3, and restore everything.
 
-    Returns (start_epoch, best) where best is {"loss": float, "score": float}.
-    No arguments, no flags: a fresh instance running this script must resume by
-    itself, otherwise unattended and spot running does not work.
+    Returns (start_epoch, best). No arguments, no flags: a fresh instance
+    running this script must resume by itself, otherwise unattended and spot
+    running does not work.
     """
     fresh = {"loss": float("inf"), "score": -1.0}
 
@@ -265,16 +260,12 @@ def load_latest(model, optimizer, scheduler, scaler):
             print("  !! download failed, starting from scratch")
             return 0, fresh
 
-    # weights_only=False is required because the checkpoint holds RNG states
-    # and a config dict, not just tensors. Safe here since we wrote it.
     ckpt = torch.load(path, map_location=DEVICE, weights_only=False)
 
     model.load_state_dict(ckpt["model"])
     optimizer.load_state_dict(ckpt["optimizer"])
     scaler.load_state_dict(ckpt["scaler"])
 
-    # A run started under ReduceLROnPlateau cannot restore into a poly
-    # schedule, and vice versa. That is not a reason to throw the weights away.
     try:
         scheduler.load_state_dict(ckpt["scheduler"])
     except Exception as e:  # noqa: BLE001
@@ -313,10 +304,13 @@ def naming_accuracy(logits, target):
     """Per-vertebra naming accuracy. Returns (hits, total).
 
     For every label present in the ground truth, take the majority prediction
-    over that vertebra's voxels and check it matches. This is the quantity the
+    over that vertebra's pixels and check it matches. This is the quantity the
     final metric rests on, and it is NOT the same as Dice: a correctly named
     vertebra with a mediocre outline still scores, while a beautifully
     segmented vertebra with the wrong name scores zero on the test set.
+
+    On a sagittal slice this counts about 13 vertebrae a sample rather than the
+    six a 3D patch offers, so the number is far less noisy per epoch.
     """
     pred = logits.argmax(dim=1)
     hits = total = 0
@@ -333,27 +327,28 @@ def naming_accuracy(logits, target):
 
 
 def save_visualization(epoch, img_tensor, mask_tensor, pred_tensor, save_dir):
+    """Input, ground truth and prediction for one fixed validation slice.
 
-    # Sagittal slice: fix the left-right axis so the vertebrae appear stacked
-    # head to foot and the numbering is actually readable.
-    # Count labelled voxels, do not sum label values, otherwise the choice is
-    # biased toward slices containing high-numbered vertebrae.
+    The array is (PA, IS). Transposing puts IS on the vertical axis and
+    flipping puts superior at the top, so the vertebrae read head to foot the
+    way a radiologist expects and the numbering is checkable by eye.
+    """
+    def view(a):
+        return np.flipud(a.T)
 
-    mid = (mask_tensor[0] > 0).sum(dim=(1, 2)).argmax().item()
+    mid = img_tensor.shape[1] // 2          # the labelled centre channel
+    img_slice = view(img_tensor[0, mid].cpu().float().numpy())
+    mask_slice = view(mask_tensor[0].cpu().numpy())
+    pred_slice = view(pred_tensor[0].argmax(dim=0).detach().cpu().numpy())
 
-    img_slice = np.rot90(img_tensor[0, 0, mid].cpu().float().numpy())
-    mask_slice = np.rot90(mask_tensor[0, mid].cpu().numpy())
-    pred_slice = np.rot90(
-        pred_tensor[0].argmax(dim=0)[mid].detach().cpu().numpy()
-    )
-
-    fig, ax = plt.subplots(1, 3, figsize=(15, 5))
+    h, w = img_slice.shape
+    fig, ax = plt.subplots(1, 3, figsize=(3 * max(w / 40, 3), max(h / 40, 4)))
 
     ax[0].imshow(img_slice, cmap="gray")
-    ax[0].set_title(f"Input (Epoch {epoch}, slice {mid})")
+    ax[0].set_title(f"Input (epoch {epoch})")
 
     for a, data, title in (
-        (ax[1], mask_slice, "Ground Truth"),
+        (ax[1], mask_slice, "Ground truth"),
         (ax[2], pred_slice, "Prediction"),
     ):
         a.imshow(img_slice, cmap="gray")
@@ -370,7 +365,7 @@ def save_visualization(epoch, img_tensor, mask_tensor, pred_tensor, save_dir):
         a.axis("off")
 
     plt.tight_layout()
-    plt.savefig(os.path.join(save_dir, f"epoch_{epoch:03d}.png"))
+    plt.savefig(os.path.join(save_dir, f"epoch_{epoch:03d}.png"), dpi=110)
     plt.close(fig)
 
 
@@ -384,18 +379,38 @@ def build_scheduler(optimizer):
 
 
 def train():
-    print(f"--- Starting Training on {DEVICE} ---")
-    print(f"Patch {PATCH_SHAPE} | batch {BATCH_SIZE} x accum {ACCUM_STEPS} "
-          f"| AMP {'on (' + str(AMP_DTYPE).split('.')[-1] + ')' if AMP_ON else 'off'}")
+    print(f"--- Sagittal 2D training on {DEVICE} ---")
+
+    train_ds = SagittalDataset("train", mode=SAG_MODE, transform=True,
+                               channels=CHANNELS)
+    val_ds = SagittalDataset("val", mode=SAG_MODE, transform=False,
+                             channels=CHANNELS)
+    if SMOKE:
+        from torch.utils.data import Subset
+
+        def _spread(ds, n):
+            # Evenly spaced, never the first n. The first slices of a volume
+            # are the lateral padding ones and carry no labels at all, so a
+            # head-of-list subset would validate on empty masks and report
+            # naming 0/0 while looking like it ran.
+            n = min(n, len(ds))
+            return Subset(ds, np.linspace(0, len(ds) - 1, n).astype(int).tolist())
+
+        train_ds = _spread(train_ds, SMOKE)
+        val_ds = _spread(val_ds, max(SMOKE // 4, BATCH_SIZE))
+        print(f"!! SMOKE TEST: {len(train_ds)} train / {len(val_ds)} val "
+              f"slices, {EPOCHS} epochs, S3 off. Nothing here is a result.")
+
+    base = train_ds.dataset if SMOKE else train_ds
+    canvas, spacing = base.canvas, base.spacing
+    print(f"Canvas {canvas} at {spacing} mm | {CHANNELS} channels | "
+          f"batch {BATCH_SIZE} x accum {ACCUM_STEPS} | "
+          f"AMP {'on (' + str(AMP_DTYPE).split('.')[-1] + ')' if AMP_ON else 'off'}")
     print(f"Run '{RUN_NAME}' | local ckpt {CKPT_LOCAL} | "
           f"S3 {CKPT_S3 if _s3_enabled() else 'disabled'}")
     print(f"Deep supervision {DEEP_SUPERVISION} | schedule {SCHED} | "
           f"selecting best on '{SELECT_ON}'")
-
-    train_ds = _DS(split="train", transform=True)
-    val_ds = _DS(split="val", transform=False)
-    print(f"--> dataset '{DATASET}' | {len(train_ds)} train samples, "
-          f"{len(val_ds)} val samples")
+    print(f"--> {len(train_ds):,} train slices, {len(val_ds):,} val slices")
 
     loader_kw = dict(num_workers=NUM_WORKERS,
                      persistent_workers=NUM_WORKERS > 0,
@@ -405,19 +420,50 @@ def train():
     val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False,
                             **loader_kw)
 
-    vis_loader = DataLoader(val_ds, batch_size=1, shuffle=False)
-    fixed_img, fixed_mask = next(iter(vis_loader))
-    fixed_img = fixed_img.to(DEVICE)
-    fixed_mask = fixed_mask.to(DEVICE)
+    # Index 0 of a split is the FIRST slice of the first volume, which is one
+    # of the lateral padding slices and carries no labels at all. Visualising
+    # that would show an empty ground truth in every epoch's PNG, which looks
+    # exactly like a model that has learnt nothing. Find a slice with
+    # vertebrae in it instead, once, at startup.
+    def _pick_vis_index(ds, tries=60):
+        """The sampled index whose target holds the most labelled pixels."""
+        best_i, best_n = 0, -1
+        for i in np.linspace(0, len(ds) - 1, min(tries, len(ds))).astype(int):
+            n = int((ds[int(i)][1] > 0).sum())
+            if n > best_n:
+                best_i, best_n = int(i), n
+        return best_i, best_n
 
-    vis_dir = f"visualizations/multi_{RUN_NAME}"
+    vis_i, vis_px = _pick_vis_index(val_ds)
+    fixed_img, fixed_mask = val_ds[vis_i]
+    fixed_img = fixed_img.unsqueeze(0).to(DEVICE)
+    fixed_mask = fixed_mask.unsqueeze(0).to(DEVICE)
+    n_vis_labels = int(len(torch.unique(fixed_mask)) - 1)
+    print(f"--> Visualising val slice {vis_i} ({n_vis_labels} vertebrae, "
+          f"{vis_px:,} labelled pixels)")
+
+    vis_dir = f"visualizations/{RUN_NAME}"
     os.makedirs(vis_dir, exist_ok=True)
     print(f"--> Visualizations will be saved to: {vis_dir}/")
 
-    model = SpineResUNet(base_filters=BASE_FILTERS,
-                         deep_supervision=DEEP_SUPERVISION).to(DEVICE)
+    model = SagResUNet(in_channels=CHANNELS, out_channels=NUM_CLASSES,
+                       base_filters=BASE_FILTERS, max_filters=MAX_FILTERS,
+                       pools=POOLS,
+                       deep_supervision=DEEP_SUPERVISION).to(DEVICE)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"--> Model parameters: {n_params:,}")
+    from multi_model import receptive_field
+    pa_rf, is_rf = receptive_field(pools=POOLS)
+    print(f"--> Model parameters: {n_params:,}  channels {model.filters}")
+    print(f"    {POOLS} poolings, receptive field {pa_rf} mm PA / {is_rf} mm IS "
+          f"(a spine runs to 703 mm, so IS must clear it)")
+
+    cfg = {"batch_size": BATCH_SIZE, "accum_steps": ACCUM_STEPS, "lr": LR,
+           "base_filters": BASE_FILTERS, "max_filters": MAX_FILTERS,
+           "pools": POOLS,
+           "canvas": list(canvas),
+           "spacing": list(spacing), "channels": CHANNELS,
+           "num_classes": NUM_CLASSES, "mode": SAG_MODE,
+           "deep_supervision": DEEP_SUPERVISION, "sched": SCHED}
 
     optimizer = optim.Adam(model.parameters(), lr=LR)
     scheduler = build_scheduler(optimizer)
@@ -427,9 +473,8 @@ def train():
 
     scaler = torch.amp.GradScaler("cuda", enabled=AMP_ON and AMP_DTYPE == torch.float16)
 
-    # ---- resume if a checkpoint exists, otherwise start fresh ----
     start_epoch, best = load_latest(model, optimizer, scheduler, scaler)
-    os.makedirs("models", exist_ok=True)
+    os.makedirs(MODEL_DIR, exist_ok=True)
     os.makedirs(CKPT_LOCAL, exist_ok=True)
 
     for epoch in range(start_epoch, EPOCHS):
@@ -474,8 +519,7 @@ def train():
                     preds = model(imgs)
 
                 # In eval the model returns a single tensor even with deep
-                # supervision on, so validation is directly comparable with
-                # runs made before the auxiliary heads existed.
+                # supervision on, so validation stays comparable across runs.
                 if isinstance(preds, (tuple, list)):
                     preds = preds[0]
                 preds = preds.float()
@@ -498,7 +542,6 @@ def train():
             save_visualization(epoch + 1, fixed_img, fixed_mask,
                                vis_pred.float(), vis_dir)
 
-        # per-class hard Dice over the val set, vertebrae only
         per_class = dice_sum[1:] / dice_cnt[1:].clamp(min=1)
         seen = dice_cnt[1:] > 0
         avg_val_dice = per_class[seen].mean().item() if seen.any() else 0.0
@@ -515,6 +558,8 @@ def train():
         print(f"  Val Mean Dice: {avg_val_dice:.4f}   <- vertebra labels (hard)")
         print(f"  Val Naming   : {name_hit}/{name_tot} = "
               f"{100 * naming:.2f}%   <- THE number")
+        print(f"                 the 3D oracle plateaued at 93.89% on PERFECT")
+        print(f"                 instances; this is on predicted pixels.")
         print("-" * 30)
 
         prev_lr = optimizer.param_groups[0]["lr"]
@@ -532,13 +577,15 @@ def train():
             best["loss"] = avg_val_loss
         if score > best["score"]:
             best["score"] = score
-            save_best(model, best, epoch)
+            save_best(model, best, epoch, cfg)
             print(f"  --> New Best Model Saved! ({SELECT_ON} = {score:.4f})")
             print("-" * 30)
 
-        # Full resumable checkpoint. Written last so best above is already
-        # updated and gets stored with it.
-        save_checkpoint(epoch, model, optimizer, scheduler, scaler, best)
+        save_checkpoint(epoch, model, optimizer, scheduler, scaler, best, cfg)
+
+    if SMOKE:
+        print("\n!! SMOKE TEST COMPLETE. The loop runs end to end. Clear SMOKE "
+              "and run for real.")
 
 
 if __name__ == "__main__":

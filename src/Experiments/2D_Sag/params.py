@@ -1,7 +1,7 @@
-from multi_model import SpineResUNet
+from multi_model import SagResUNet
 import torch
 
-model = SpineResUNet()
+model = SagResUNet()
 total_params = sum(p.numel() for p in model.parameters())
 trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 

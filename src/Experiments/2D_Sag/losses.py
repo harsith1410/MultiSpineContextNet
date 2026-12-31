@@ -1,3 +1,18 @@
+"""Losses for the sagittal 2D pipeline.
+
+This is losses.py unchanged except for this header, because every function in
+it is dimension-agnostic and already works on 2D tensors:
+
+  * per_class_dice indexes probs[:, c] and compares against (target == c), both
+    of which broadcast over (B, C, H, W) exactly as over (B, C, D, H, W).
+  * downsample_target calls F.interpolate with an explicit size, which takes a
+    2-tuple as happily as a 3-tuple.
+  * foreground_dice and hard_dice_stats do the same.
+
+It is duplicated rather than imported so this folder stays isolated from the 3D
+pipeline. If you change one, change both.
+"""
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -77,11 +92,10 @@ def downsample_target(target, size):
 class DeepSupervisionLoss(nn.Module):
     """Wraps CEDiceLoss and also applies it at the 1/2 and 1/4 decoder levels.
 
-    SpineResUNet already builds the auxiliary heads when deep_supervision=True
-    and returns (out, ds2, ds3) in training mode. Gradient reaching the middle
-    of the decoder directly, rather than only through the final 1x1, is one of
-    the few changes that costs essentially nothing and reliably speeds up
-    convergence on a 3D U-Net.
+    SagResUNet builds the auxiliary heads when deep_supervision=True and returns
+    (out, ds2, ds3) in training mode. Gradient reaching the middle of the
+    decoder directly, rather than only through the final 1x1, costs essentially
+    nothing and reliably speeds up convergence.
 
     Only the full-resolution term is reported as the headline loss, so the
     numbers stay comparable with runs made before this existed.
